@@ -1123,6 +1123,8 @@ void DX12SwapChain::ProcessWindowStateTransition()
 
 void DX12SwapChain::ReleaseResizeDependentResources()
 {
+	frameWarp.ResetAfterIdle();
+	frameWarpFence = 0;
 	ReShadeDepth::ResetAfterIdle();
 	EndNativeUI();
 	NativeInterfaceUI::ReleaseResources();
@@ -1441,6 +1443,16 @@ HRESULT DX12SwapChain::ResizeTarget(const DXGI_MODE_DESC* a_newTargetParameters)
 void DX12SwapChain::CreateInterop()
 {
 	ENBRenderDomain::Get().Initialize(swapChainDesc.Width, swapChainDesc.Height);
+	if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) {
+		DX::ThrowIfFailed(d3d11Device->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(d3d11Fence.put())));
+		DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(d3d12Fence.put())));
+		DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(commandFence.put())));
+		protonFence = std::make_unique<ProtonFence>();
+		protonFence->Initialize(d3d11Fence.get(), d3d12Fence.get());
+		logger::info("[Interop] Wine: private fences, asynchronous D3D11 -> D3D12");
+		RecreateInteropTextures();
+		return;
+	}
 	DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(d3d12Fence.put())));
 	DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(commandFence.put())));
 	const auto openSharedFence = [&](ID3D12Fence* fence, winrt::com_ptr<ID3D11Fence>& target) {
@@ -1947,11 +1959,25 @@ bool DX12SwapChain::IsFrameSlotComplete(UINT slot) const
 	return completed != UINT64_MAX && completed >= frameSlotFenceValues[slot];
 }
 
+HRESULT DX12SwapChain::SignalD3D11(UINT64 value)
+{
+	const auto hr = d3d11Context->Signal(d3d11Fence.get(), value);
+	return SUCCEEDED(hr) && protonFence ? protonFence->Publish(value) : hr;
+}
+
+HRESULT DX12SwapChain::WaitOnD3D11(UINT64 value)
+{
+	// Never put a DXVK GPU wait in front of a Present that may serialize
+	// both Vulkan devices. Only actual D3D11 consumers need this CPU wait.
+	if (protonFence) return WaitForCommandFence(value) ? S_OK : DXGI_ERROR_DEVICE_REMOVED;
+	return d3d11Context->Wait(d3d11CommandFence.get(), value);
+}
+
 bool DX12SwapChain::QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker)
 {
 	if (deviceLost) return false;
 	if (a_value == 0) return true;
-	if (!commandFence || !d3d11CommandFence || !d3d11Context) return false;
+	if (!commandFence || (!d3d11CommandFence && !protonFence) || !d3d11Context) return false;
 	const auto completed = commandFence->GetCompletedValue();
 	if (completed == UINT64_MAX) {
 		deviceLost = true;
@@ -1960,7 +1986,7 @@ bool DX12SwapChain::QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker)
 	if (completed >= a_value) return true;
 	FrameTiming::CpuScope timing("Interop.D3D11ReuseWait");
 	FrameTiming::Gpu11Scope gpu(gpuMarker);
-	return SUCCEEDED(d3d11Context->Wait(d3d11CommandFence.get(), a_value));
+	return SUCCEEDED(WaitOnD3D11(a_value));
 }
 
 bool DX12SwapChain::WaitForFrameSlot(UINT a_frameIndex, bool a_inputsOnly)
@@ -1986,7 +2012,7 @@ bool DX12SwapChain::GetRetirementFences(uint64_t& a_d3d11, uint64_t& a_d3d12)
 	FrameTiming::CpuScope timing("Interop.D3D11RetirementSignal");
 	if (!d3d11Context || !d3d11Fence || !commandFence || deviceLost) { return false; }
 	const auto value = fenceValue++;
-	if (FAILED(d3d11Context->Signal(d3d11Fence.get(), value))) { return false; }
+	if (FAILED(SignalD3D11(value))) { return false; }
 	a_d3d11 = value;
 	a_d3d12 = commandFenceValue - 1;
 	return true;
@@ -2066,7 +2092,7 @@ bool DX12SwapChain::WaitForInteropIdle()
 		return WaitForGPUIdle();
 	}
 	const auto value = fenceValue++;
-	if (FAILED(d3d11Context->Signal(d3d11Fence.get(), value))) {
+	if (FAILED(SignalD3D11(value))) {
 		return false;
 	}
 	d3d11Context->Flush();
@@ -2154,7 +2180,7 @@ std::shared_ptr<D3D11D3D12SharedTexture> DX12SwapChain::CaptureScreenshot()
 		auto* image = output->resource12.get();
 		d3d11Context->CopyResource(input->resource11.get(), source);
 		const auto inputFence = fenceValue++;
-		DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), inputFence));
+		DX::ThrowIfFailed(SignalD3D11(inputFence));
 		d3d11Context->Flush();
 		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), inputFence));
 		std::array<D3D12_RESOURCE_BARRIER, 3> barriers{};
@@ -2386,7 +2412,7 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	const auto inputFence = fenceValue++;
 	{
 		FrameTiming::CpuScope publish("Interop.MenuInputPublish");
-		DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), inputFence));
+		DX::ThrowIfFailed(SignalD3D11(inputFence));
 		// Publish the UI copy before the D3D12 consumer waits on it.
 		d3d11Context->Flush();
 		DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), inputFence));
@@ -2415,7 +2441,7 @@ void DX12SwapChain::ResolveNativeUIForMenu(const char* marker)
 	if (!rendered) { return; }
 	{
 		FrameTiming::Gpu11Scope gpu("Interop.MenuCompositeWait");
-		DX::ThrowIfFailed(d3d11Context->Wait(d3d11CommandFence.get(), command.fenceValue));
+		DX::ThrowIfFailed(WaitOnD3D11(command.fenceValue));
 	}
 	d3d11Context->CopyResource(uiTarget, menuComposite->resource11.get());
 	nativeUIIncludesScene = true;
@@ -2595,6 +2621,14 @@ void main(uint3 p : SV_DispatchThreadID)
 	}
 }
 
+bool DX12SwapChain::AreDLSSGPresentationHooksLoaded() const
+{
+	auto* streamline = Streamline::GetSingleton();
+	bool loaded = false;
+	return streamline->featureDLSSG && streamline->slIsFeatureLoaded &&
+		streamline->slIsFeatureLoaded(sl::kFeatureDLSS_G, loaded) == sl::Result::eOk && loaded;
+}
+
 bool DX12SwapChain::SetDLSSGPresentationHooks(bool a_enabled)
 {
 	auto* streamline = Streamline::GetSingleton();
@@ -2670,33 +2704,61 @@ void DX12SwapChain::UpdatePresentationBackend()
 {
 	auto* upscaling = Upscaling::GetSingleton();
 	const auto& settings = upscaling->settings;
+	// Release a failed feature's scratch as soon as its last submission
+	// retires. Keep the failure latched until the user toggles Warp off.
+	const bool warpOff = !FrameWarp::Selected(settings.reflexMode);
+	const bool retireWarp = frameWarpFence && (warpOff || frameWarp.Failed());
+	const bool clearWarpError = warpOff && frameWarp.Failed();
+	if ((retireWarp || clearWarpError) && commandFence && !deviceLost) {
+		const auto done = commandFence->GetCompletedValue();
+		if (done != UINT64_MAX && done >= frameWarpFence) {
+			frameWarp.ResetAfterIdle(warpOff);
+			frameWarpFence = 0;
+		}
+	}
+
 	const auto wasNative = UsesNativePresentation();
 	const auto provider = upscaling->GetFGProvider();
 	auto* streamline = Streamline::GetSingleton();
 	const auto& domain = ENBRenderDomain::Get();
 	const bool changingProvider = upscaling->FGProviderChangePending();
-	const bool wantsNative = changingProvider || (settings.frameGenerationMode == 0 &&
-		!upscaling->ShouldUseFrameGeneration(false) &&
+	const bool frameGenerationOff = settings.frameGenerationMode == 0 &&
+		!upscaling->ShouldUseFrameGeneration(false);
+	// Keeping SR on its producing device avoids a per-frame readback wait on Wine.
+	const bool wantsNative = changingProvider || (frameGenerationOff && !(protonFence && settings.upscaleMethodPreference != 0) &&
 		(settings.upscaleMethodPreference != 0 || !domain.Active() || domain.Quality() == 0));
+	const auto currentDesc = swapChainDesc;
+	const bool nativeFormat = currentDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+		currentDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+		currentDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	const bool targetNative = wantsNative && nativeFormat;
+	// A D3D12 presenter that must stay (HDR10 output, ENB scene domain without SR,
+	// or a platform that forces it) only needs DLSS-G's Present hooks while DLSS-G
+	// may generate frames. With them loaded, SL's pacer keeps calling NVAPI's
+	// dynamic-MFG setup every Present even with FG Off.
+	const bool dlssgProvider = provider == Upscaling::FGProvider::DLSSG && streamline->featureDLSSG &&
+		streamline->UsesD3D12() && streamline->slSetFeatureLoaded;
+	const bool targetDLSSGHooks = !targetNative && dlssgProvider && !frameGenerationOff;
+	const bool wasDLSSGHooks = !wasNative && dlssgProvider && AreDLSSGPresentationHooksLoaded();
 	if (changingProvider && wasNative && IsReady() && !deviceLost && !IsLoadingRecoveryPending()) {
 		// The old generator and its pacing hooks have already retired on the
 		// native presenter. The next frame may now create the new SDK chain.
 		upscaling->ApplyFGProviderPreference(swapChainDesc.Format);
 		return;
 	}
-	if (wantsNative == wasNative || !IsReady() || deviceLost || IsWindowUnavailable() ||
+	const bool hooksChange = !changingProvider && !targetNative && !wasNative && dlssgProvider &&
+		targetDLSSGHooks != wasDLSSGHooks;
+	if ((targetNative == wasNative && !hooksChange) || !IsReady() || deviceLost || IsWindowUnavailable() ||
 		IsLoadingRecoveryPending() || Util::State_GetSingleton()->frameCount < 30 ||
 		GetTickCount64() < nextPresentationRetry || RE::BSGraphics::GetRendererData()->requestWindowSizeChange) {
 		return;
 	}
-	if (wantsNative && (streamline->NeedsDLSSGPresentSafety() || XeSS::GetSingleton()->FGEnabled() ||
-		FidelityFX::GetSingleton()->IsFrameGenerationEnabled())) return;
+	if ((targetNative || (wasDLSSGHooks && !targetDLSSGHooks)) &&
+		(streamline->NeedsDLSSGPresentSafety() || XeSS::GetSingleton()->FGEnabled() ||
+			FidelityFX::GetSingleton()->IsFrameGenerationEnabled())) return;
 	if (provider == Upscaling::FGProvider::DLSSG && streamline->featureDLSSG &&
 		(!streamline->UsesD3D12() || !streamline->slSetFeatureLoaded)) return;
-	const auto currentDesc = swapChainDesc;
-	if (currentDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
-		currentDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
-		currentDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT) return;
+	if (targetNative == wasNative && !hooksChange) return;
 
 	if (changingPresentation.exchange(true, std::memory_order_acq_rel)) return;
 	struct FinishTransition
@@ -2727,7 +2789,7 @@ void DX12SwapChain::UpdatePresentationBackend()
 	}
 	// DLSS-G may still own references after OFF has taken effect. Drain its
 	// input fence while the old swapchain and its completion state still exist.
-	if (wantsNative && provider == Upscaling::FGProvider::DLSSG && streamline->slDLSSGGetState) {
+	if (!targetDLSSGHooks && provider == Upscaling::FGProvider::DLSSG && streamline->slDLSSGGetState) {
 		sl::DLSSGState state{};
 		if (streamline->slDLSSGGetState(streamline->viewport, state, nullptr) == sl::Result::eOk &&
 			state.inputsProcessingCompletionFence && state.lastPresentInputsProcessingCompletionFenceValue) {
@@ -2753,8 +2815,8 @@ void DX12SwapChain::UpdatePresentationBackend()
 	}
 	d3d11Context->Flush();
 
-	const auto create = [&](bool native) -> HRESULT {
-		if (!SetDLSSGPresentationHooks(!native)) return E_FAIL;
+	const auto create = [&](bool native, bool dlssgHooks) -> HRESULT {
+		if (!SetDLSSGPresentationHooks(!native && dlssgHooks)) return E_FAIL;
 		nativePresentation.store(native, std::memory_order_release);
 		if (native) return CreateNativeSwapChain(factory.get(), currentDesc);
 
@@ -2774,12 +2836,13 @@ void DX12SwapChain::UpdatePresentationBackend()
 		}
 	};
 
-	if (const auto hr = create(wantsNative); FAILED(hr)) {
+	if (const auto hr = create(targetNative, targetDLSSGHooks); FAILED(hr)) {
 		logger::warn("[Presentation] Switching to {} failed (0x{:08X}); restoring previous presenter",
-			wantsNative ? "D3D11" : "D3D12", static_cast<uint32_t>(hr));
+			targetNative ? "D3D11" : (targetDLSSGHooks || !dlssgProvider ? "D3D12" : "D3D12 without DLSS-G hooks"),
+			static_cast<uint32_t>(hr));
 		nextPresentationRetry = GetTickCount64() + 5000;
 		upscaling->activeFGProvider = provider;
-		if (!ReleasePresentationBackend() || FAILED(create(wasNative))) {
+		if (!ReleasePresentationBackend() || FAILED(create(wasNative, wasDLSSGHooks || !dlssgProvider))) {
 			logger::error("[Presentation] Could not restore the previous presenter");
 			deviceLost = true;
 			return;
@@ -2792,8 +2855,9 @@ void DX12SwapChain::UpdatePresentationBackend()
 	ResetLatencyTelemetry();
 	OSD::GetSingleton()->Reset();
 	streamline->RequestTemporalReset();
+	const bool dlssgHooksNow = !native && dlssgProvider && AreDLSSGPresentationHooksLoaded();
 	logger::info("[Presentation] Switched to {} in {:.2f} ms, game swapchain={} frame={}",
-		native ? "D3D11" : "D3D12",
+		native ? "D3D11" : (dlssgHooksNow || !dlssgProvider ? "D3D12" : "D3D12 without DLSS-G hooks"),
 		std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
 		static_cast<void*>(swapChainProxy), Util::State_GetSingleton()->frameCount);
 }
@@ -2956,7 +3020,7 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 		FrameTiming::Finish11();
 		{
 			FrameTiming::CpuScope signal("Present.D3D11Signal");
-			DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+			DX::ThrowIfFailed(SignalD3D11(fenceValue));
 		}
 		// Publish the complete D3D11 UI batch before the consumer queue waits.
 		{
@@ -3226,7 +3290,26 @@ HRESULT DX12SwapChain::Present(UINT SyncInterval, UINT Flags)
 	return S_OK;
 }
 
-DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentFrame(bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration, bool a_waitForD3D11Consumption)
+bool DX12SwapChain::FrameWarpAvailable() const
+{
+	const auto* streamline = Streamline::GetSingleton();
+	return streamline->frameWarpRuntime && streamline->UsesD3D12() && !frameWarp.Failed();
+}
+
+bool DX12SwapChain::FrameWarpActive() const
+{
+	return FrameWarp::Selected(Upscaling::GetSingleton()->settings.reflexMode) && FrameWarpAvailable() &&
+		CanEvaluateD3D12() && !temporalFeaturesSuspended && !IsLoadingRecoveryPending() && !IsWindowUnavailable();
+}
+
+std::optional<FrameWarp::Turn> DX12SwapChain::SampleFrameWarp(uint32_t frame)
+{
+	if (!FrameWarpActive()) return {};
+	return FrameWarp::Sample(hwnd, frame);
+}
+
+DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentFrame(bool a_evaluateDLSS, bool a_evaluateFSR,
+	bool a_evaluateFSRFrameGeneration, bool a_waitForD3D11Consumption, const FrameWarp::Turn* nativeTurn)
 {
 	D3D12EvaluationResult result{};
 	if (!CanEvaluateD3D12() || temporalFeaturesSuspended || IsWindowUnavailable()) {
@@ -3237,12 +3320,19 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 		a_evaluateFSRFrameGeneration = false;
 	}
 
-	if (!a_evaluateDLSS && !a_evaluateFSR && !a_evaluateFSRFrameGeneration) {
+	if (!a_evaluateDLSS && !a_evaluateFSR && !a_evaluateFSRFrameGeneration && !nativeTurn) {
 		return result;
 	}
 
-	if (a_evaluateFSR && !Upscaling::GetSingleton()->PrepareD3D12TemporalSR(frameIndex)) return result;
 	auto* upscaling = Upscaling::GetSingleton();
+	auto* streamline = Streamline::GetSingleton();
+	// Pump input before taking a slot or opening a command list. A window
+	// message may cause the game to re-enter the renderer or change size.
+	const auto frame = Util::State_GetSingleton()->frameCount;
+	const auto late = (a_evaluateDLSS || a_evaluateFSR) ? SampleFrameWarp(frame) : std::nullopt;
+	const auto* turn = late ? &*late : nativeTurn;
+	if (!CanEvaluateD3D12() || IsWindowUnavailable() || frame != Util::State_GetSingleton()->frameCount) return result;
+	if (a_evaluateFSR && !Upscaling::GetSingleton()->PrepareD3D12TemporalSR(frameIndex)) return result;
 	if (a_evaluateFSRFrameGeneration && upscaling->GetFGProvider() == Upscaling::FGProvider::XeSS &&
 		!XeSS::GetSingleton()->PrepareFG(upscaling->settings.xessGeneratedFrames + 1)) {
 		a_evaluateFSRFrameGeneration = false;
@@ -3250,7 +3340,6 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 	}
 	const auto evaluationFrameIndex = frameIndex;
 	nvngx::dlss_nr::D3D12EvaluationParameters nrPreparation{};
-	auto* streamline = Streamline::GetSingleton();
 	if ((a_evaluateDLSS || a_evaluateFSR) && streamline->GetD3D12DLSSNRPreparation(evaluationFrameIndex, nrPreparation)) {
 		// Lifecycle work precedes this frame's input-ready queue wait. Flush
 		// D3D11 explicitly before the exceptional CPU drain, then submit NGX
@@ -3286,7 +3375,7 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 		FrameTiming::CpuScope publish("Interop.EvaluationInputPublish");
 		{
 			FrameTiming::CpuScope signal("Interop.D3D11InputSignal");
-			DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+			DX::ThrowIfFailed(SignalD3D11(fenceValue));
 		}
 		// Publish scene/guide copies independently of subsequent UI rendering.
 		{
@@ -3306,7 +3395,28 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 	{
 		FrameTiming::CpuScope cpu("Upscaling.D3D12Evaluate");
 		commandContext.timing.Begin(d3d12Device.get(), commandList, "Upscaling.D3D12Evaluate");
-		result = EvaluateD3D12WorkOnCommandList(commandList, evaluationFrameIndex, a_evaluateDLSS, a_evaluateFSR, a_evaluateFSRFrameGeneration);
+		const auto slot = evaluationFrameIndex;
+		if (a_evaluateFSR) result.fsr = upscaling->EvaluateD3D12FSR(commandList, slot);
+		if (a_evaluateDLSS) result.dlss = upscaling->EvaluateD3D12DLSS(commandList, slot);
+		const bool succeeded = (!a_evaluateFSR || result.fsr) && (!a_evaluateDLSS || result.dlss);
+		if (turn && succeeded) {
+			// Use the actual final SR/NR color. Never select a leftover guide
+			// by size alone after a hot switch between providers.
+			const auto stamp = result.fsr ? upscaling->fsrDepthCaptureFrames[slot] : upscaling->dlssDepthCaptureFrames[slot];
+			if (stamp == static_cast<uint64_t>(frame) + 1) {
+				auto* scene = result.fsr ? upscaling->fsrOutputD3D12[slot].get() :
+					result.dlss && upscaling->dlssD3D12Sharpened[slot] ? upscaling->dlssSharpenedD3D12[slot].get() : upscaling->dlssgHUDLessD3D12[slot].get();
+				auto* depth = result.fsr ? upscaling->fsrDepthD3D12[slot].get() :
+					result.dlss ? upscaling->dlssDepthD3D12[slot].get() : upscaling->dlssgDepthD3D12[slot].get();
+				FrameTiming::Gpu12Scope gpu(commandList, "Reflex2.FrameWarp");
+				result.warped = frameWarp.Evaluate(d3d12Device.get(), commandList, commandContext.warp, scene, depth, *turn,
+					upscaling->GetFrameWarpAlpha(slot, frame));
+			}
+		}
+		// Both external FG and DLSS-G's later tags see the same HUD-less
+		// image that the game will compose, including on warp failure.
+		if (a_evaluateFSRFrameGeneration && succeeded)
+			result.externalFrameGeneration = upscaling->EvaluateExternalFrameGeneration(commandList, slot);
 		commandContext.timing.End(commandList);
 	}
 
@@ -3314,6 +3424,7 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 	// Submit and retire this list even on failure before shared inputs are reused.
 	ExecuteCommandContext(commandContext);
 	const auto signalValue = commandContext.fenceValue;
+	if (turn) frameWarpFence = signalValue;
 	frameSlotFenceValues[evaluationFrameIndex] = signalValue;
 	inputReuseFenceValues[evaluationFrameIndex] = signalValue;
 	inputsUsedAtPresent[evaluationFrameIndex] = upscaling->IsFrameGenerationActive() ||
@@ -3322,32 +3433,8 @@ DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkForCurrentF
 	if (a_waitForD3D11Consumption) {
 		FrameTiming::CpuScope wait("Interop.D3D11ResultWait");
 		FrameTiming::Gpu11Scope gpu("Interop.D3D11ResultWait");
-		DX::ThrowIfFailed(d3d11Context->Wait(d3d11CommandFence.get(), signalValue));
+		DX::ThrowIfFailed(WaitOnD3D11(signalValue));
 	}
-	return result;
-}
-
-DX12SwapChain::D3D12EvaluationResult DX12SwapChain::EvaluateD3D12WorkOnCommandList(ID3D12GraphicsCommandList* a_commandList, UINT a_frameIndex, bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration)
-{
-	D3D12EvaluationResult result{};
-	if (!a_commandList) {
-		return result;
-	}
-
-	auto* upscaling = Upscaling::GetSingleton();
-	if (a_evaluateFSR) {
-		result.fsr = upscaling->EvaluateD3D12FSR(a_commandList, a_frameIndex);
-	}
-	if (a_evaluateDLSS) {
-		result.dlss = upscaling->EvaluateD3D12DLSS(a_commandList, a_frameIndex);
-	}
-
-	const bool upscalerRequested = a_evaluateFSR || a_evaluateDLSS;
-	const bool upscalerSucceeded = (!a_evaluateFSR || result.fsr) && (!a_evaluateDLSS || result.dlss);
-	if (a_evaluateFSRFrameGeneration && (!upscalerRequested || upscalerSucceeded)) {
-		result.externalFrameGeneration = upscaling->EvaluateExternalFrameGeneration(a_commandList, a_frameIndex);
-	}
-
 	return result;
 }
 

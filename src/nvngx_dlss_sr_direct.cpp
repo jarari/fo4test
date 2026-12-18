@@ -80,36 +80,11 @@ namespace nvngx::dlss_sr
 		}
 		bindAttempted_ = true;
 
-		// The driver NGX core is loaded and initialized for our device by
-		// Streamline (sl.common) once its DLSS plugin is loaded. Only bind
-		// the core; feature snippets such as nvngx_dlss.dll are not cores.
-		constexpr const wchar_t* kCoreModules[] = { L"_nvngx.dll", L"nvngx.dll" };
-		for (const auto* name : kCoreModules) {
-			const auto module = GetModuleHandleW(name);
-			if (!module) {
-				continue;
-			}
-			const auto resolve = [module](auto& a_function, const char* a_name) {
-				a_function = reinterpret_cast<std::remove_reference_t<decltype(a_function)>>(GetProcAddress(module, a_name));
-				return a_function != nullptr;
-			};
-			const bool complete =
-				resolve(allocateParameters_, "NVSDK_NGX_D3D12_AllocateParameters") &
-				resolve(destroyParameters_, "NVSDK_NGX_D3D12_DestroyParameters") &
-				resolve(createFeature_, "NVSDK_NGX_D3D12_CreateFeature") &
-				resolve(evaluateFeature_, "NVSDK_NGX_D3D12_EvaluateFeature") &
-				resolve(releaseFeature_, "NVSDK_NGX_D3D12_ReleaseFeature");
-			if (complete) {
-				wchar_t modulePath[MAX_PATH]{};
-				GetModuleFileNameW(module, modulePath, static_cast<DWORD>(std::size(modulePath)));
-				logger::info("[DLSS-SR Direct] Using shared NGX core operations from {}", std::filesystem::path(modulePath).string());
-				return true;
-			}
-			allocateParameters_ = nullptr;
-			destroyParameters_ = nullptr;
-			createFeature_ = nullptr;
-			evaluateFeature_ = nullptr;
-			releaseFeature_ = nullptr;
+		if (const auto module = BindCore()) {
+			wchar_t modulePath[MAX_PATH]{};
+			GetModuleFileNameW(module, modulePath, static_cast<DWORD>(std::size(modulePath)));
+			logger::info("[DLSS-SR Direct] Using shared NGX core operations from {}", std::filesystem::path(modulePath).string());
+			return true;
 		}
 
 		MarkUnavailable("No initialized NGX core module exposes the D3D12 feature operations", NVSDK_NGX_Result_FAIL_NotInitialized);

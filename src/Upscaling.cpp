@@ -10,6 +10,7 @@
 #include <cstring>
 #include <d3dcompiler.h>
 #include <filesystem>
+#include <intrin.h>
 #include <limits>
 #include <mutex>
 #include <memory>
@@ -882,6 +883,16 @@ namespace
 			currentDesc.MiscFlags == a_desc.MiscFlags;
 	}
 
+	void EnsureTextureSRV(Texture2D& texture)
+	{
+		if (texture.srv) return;
+		D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+		view.Format = texture.desc.Format;
+		view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		view.Texture2D.MipLevels = 1;
+		texture.CreateSRV(view);
+	}
+
 	void EnsureTexture2D(
 		D3D11_TEXTURE2D_DESC a_desc,
 		std::unique_ptr<Texture2D>& a_texture,
@@ -896,13 +907,7 @@ namespace
 			a_texture = std::make_unique<Texture2D>(a_desc);
 		}
 
-		if (a_createSRV && !a_texture->srv) {
-			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-			srvDesc.Format = a_desc.Format;
-			srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-			srvDesc.Texture2D.MipLevels = 1;
-			a_texture->CreateSRV(srvDesc);
-		}
+		if (a_createSRV) EnsureTextureSRV(*a_texture);
 
 		if (a_createUAV && !a_texture->uav) {
 			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
@@ -1256,44 +1261,61 @@ namespace
 	}
 }
 
+namespace
+{
+	// Render-domain allocation size published for the proxy image-space range.
+	// BSGraphics::State is shared with UI/job threads (LooksMenu face pick,
+	// VATS/console mouse picks), so it must never be shrunk transiently.
+	struct ProxyImageSpaceDimensions
+	{
+		float widthScale{ 1.0f };   // proxy width / State backBufferWidth
+		float heightScale{ 1.0f };  // proxy height / State backBufferHeight
+	};
+	thread_local ProxyImageSpaceDimensions g_proxyImageSpaceDimensions;
+
+	std::uintptr_t g_bokehRenderBegin = 0;
+	std::uintptr_t g_bokehRenderEnd = 0;
+
+	[[nodiscard]] bool IsBokehRenderCaller(const void* a_returnAddress)
+	{
+		const auto address = reinterpret_cast<std::uintptr_t>(a_returnAddress);
+		return g_bokehRenderBegin != 0 && address > g_bokehRenderBegin && address < g_bokehRenderEnd;
+	}
+}
+
 class ScopedProxyImageSpaceDimensions
 {
 public:
 	ScopedProxyImageSpaceDimensions(
-		RE::BSGraphics::State* a_state,
+		const RE::BSGraphics::State* a_state,
 		float a_widthRatio,
-		float a_heightRatio) :
-		state_(a_state)
+		float a_heightRatio)
 	{
-		if (!state_ || !(a_widthRatio > 0.0f && a_widthRatio <= 1.0f) ||
+		if (!a_state || !(a_widthRatio > 0.0f && a_widthRatio <= 1.0f) ||
 			!(a_heightRatio > 0.0f && a_heightRatio <= 1.0f) ||
-			(a_widthRatio == 1.0f && a_heightRatio == 1.0f)) {
-			state_ = nullptr;
+			(a_widthRatio == 1.0f && a_heightRatio == 1.0f) ||
+			a_state->backBufferWidth == 0 || a_state->backBufferHeight == 0) {
 			return;
 		}
 
-		backBufferWidth_ = state_->backBufferWidth;
-		backBufferHeight_ = state_->backBufferHeight;
-		screenWidth_ = state_->screenWidth;
-		screenHeight_ = state_->screenHeight;
-
-		state_->backBufferWidth = ScaleDimension(backBufferWidth_, a_widthRatio);
-		state_->backBufferHeight = ScaleDimension(backBufferHeight_, a_heightRatio);
-		state_->screenWidth = ScaleDimension(screenWidth_, a_widthRatio);
-		state_->screenHeight = ScaleDimension(screenHeight_, a_heightRatio);
+		previous_ = g_proxyImageSpaceDimensions;
+		g_proxyImageSpaceDimensions.widthScale =
+			static_cast<float>(ScaleDimension(a_state->backBufferWidth, a_widthRatio)) /
+			static_cast<float>(a_state->backBufferWidth);
+		g_proxyImageSpaceDimensions.heightScale =
+			static_cast<float>(ScaleDimension(a_state->backBufferHeight, a_heightRatio)) /
+			static_cast<float>(a_state->backBufferHeight);
 		++g_proxyImageSpaceDimensionsDepth;
+		active_ = true;
 	}
 
 	~ScopedProxyImageSpaceDimensions()
 	{
-		if (!state_) {
+		if (!active_) {
 			return;
 		}
 
-		state_->backBufferWidth = backBufferWidth_;
-		state_->backBufferHeight = backBufferHeight_;
-		state_->screenWidth = screenWidth_;
-		state_->screenHeight = screenHeight_;
+		g_proxyImageSpaceDimensions = previous_;
 		if (g_proxyImageSpaceDimensionsDepth != 0) {
 			--g_proxyImageSpaceDimensionsDepth;
 		}
@@ -1308,11 +1330,73 @@ private:
 		return std::max(1u, static_cast<std::uint32_t>(static_cast<float>(a_dimension) * a_ratio));
 	}
 
-	RE::BSGraphics::State* state_{ nullptr };
-	std::uint32_t backBufferWidth_{ 0 };
-	std::uint32_t backBufferHeight_{ 0 };
-	std::uint32_t screenWidth_{ 0 };
-	std::uint32_t screenHeight_{ 0 };
+	ProxyImageSpaceDimensions previous_{};
+	bool active_{ false };
+};
+
+/**
+ * @brief Bokeh DOF derives pixel constant row 1 (2/w, 1.147/w, 1.638/h) and
+ * vertex constant row 0 (w, h, w/2, h/2) from State.backBufferWidth/Height.
+ * Rescale only those constants, and only for calls made by Bokeh::Render while
+ * the proxy range is active, instead of mutating the shared State.
+ */
+struct ImageSpaceShaderParam_SetPixelConstant_BokehProxy
+{
+	static void thunk(void* This, int a_row, float a_x, float a_y, float a_z, float a_w)
+	{
+		if (a_row == 1 && g_bokehProxyScopeDepth != 0 && IsBokehRenderCaller(_ReturnAddress())) {
+			const auto& dims = g_proxyImageSpaceDimensions;
+			a_x /= dims.widthScale;
+			a_y /= dims.widthScale;
+			a_z /= dims.heightScale;
+		}
+		func(This, a_row, a_x, a_y, a_z, a_w);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct ImageSpaceShaderParam_SetVertexConstant_BokehProxy
+{
+	static void thunk(void* This, int a_row, float a_x, float a_y, float a_z, float a_w)
+	{
+		if (a_row == 0 && g_bokehProxyScopeDepth != 0 && IsBokehRenderCaller(_ReturnAddress())) {
+			const auto& dims = g_proxyImageSpaceDimensions;
+			a_x *= dims.widthScale;
+			a_y *= dims.heightScale;
+			a_z *= dims.widthScale;
+			a_w *= dims.heightScale;
+		}
+		func(This, a_row, a_x, a_y, a_z, a_w);
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+/**
+ * @brief Keep LooksMenu's face pick inside the window it projects through.
+ *
+ * ThrowPick runs on a job thread and reads LooksMenu::CursorLocation and the shared
+ * State back-buffer size independently. MoveSculptCursor stores the raw cursor before
+ * clamping it, and ENB's native UI pass swaps State between scene and display sizes, so
+ * the pair can disagree. NiCamera::WindowPointToRay then returns false without writing
+ * the ray, and PickFaceRegion walks uninitialized stack data.
+ */
+struct LooksMenu_ThrowPick_WindowPointToRay
+{
+	static bool thunk(void* a_camera, std::int32_t a_x, std::int32_t a_y, RE::NiPoint3& a_origin, RE::NiPoint3& a_direction, float a_width, float a_height)
+	{
+		if (a_width >= 1.0f && a_height >= 1.0f) {
+			a_x = std::clamp(a_x, 0, static_cast<std::int32_t>(a_width) - 1);
+			a_y = std::clamp(a_y, 0, static_cast<std::int32_t>(a_height) - 1);
+		}
+		if (func(a_camera, a_x, a_y, a_origin, a_direction, a_width, a_height)) {
+			return true;
+		}
+		// Still out of range (no usable window size): give PickFaceRegion a ray that hits nothing.
+		a_origin = {};
+		a_direction = {};
+		return false;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
 };
 
 /** @brief Replace Bokeh's transient pooled targets after the engine resolves their physical slots. */
@@ -1387,10 +1471,10 @@ struct DrawWorld_Imagespace_RenderEffectRange
 			SetDynamicResolutionRatio(renderTargetManager, 1.0f, 1.0f);
 
 			{
-				// The proxy targets and their RenderTargetProperties are render-sized, but
-				// several effects read State's allocation dimensions directly. Bokeh DOF,
-				// for example, derives its vertex constants from backBufferWidth/Height.
-				// Keep those constants in the same domain while the proxy range executes.
+				// The proxy targets and their RenderTargetProperties are render-sized.
+				// Within effects 4..13 only Bokeh DOF reads State's allocation size
+				// directly; its constants are rescaled by the SetPixel/VertexConstant
+				// hooks. State itself stays untouched because UI/job threads read it.
 				const ScopedProxyImageSpaceDimensions proxyDimensions(
 					gameViewport,
 					frameDynamicWidthRatio,
@@ -1609,7 +1693,7 @@ struct DrawWorld_FrameGenerationForward
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
-/** @brief Hook first-person alpha rendering to repair its frame-generation motion/depth inputs */
+/** @brief Capture the first-person alpha pass for FG guides and the Frame Warp exclusion mask. */
 struct DrawWorld_FrameGenerationFirstPersonAlpha
 {
 	static void thunk(void* This)
@@ -2008,6 +2092,33 @@ void Upscaling::InstallHooks()
 		REL::ID{ 1108909, 2318617 },
 		5,
 		"ImageSpaceEffectBokehDepthOfField::Dispatch");
+	// Bokeh constants follow the proxy render size without touching shared State.
+	// Size covers Bokeh::Render's body (OG 0x8BC, AE 0x889) for return-address filtering.
+	g_bokehRenderBegin = REL::ID{ 1108909, 2318617 }.address();
+	g_bokehRenderEnd = g_bokehRenderBegin + (isOG ? 0x8BC : 0x889);
+	stl::detour_thunk_gateway<ImageSpaceShaderParam_SetPixelConstant_BokehProxy>(
+		REL::ID{ 959652, 2317840 },
+		isOG ? 6 : 11,
+		"ImageSpaceShaderParam::SetPixelConstant");
+	stl::detour_thunk_gateway<ImageSpaceShaderParam_SetVertexConstant_BokehProxy>(
+		REL::ID{ 614318, 2317838 },
+		isOG ? 6 : 11,
+		"ImageSpaceShaderParam::SetVertexConstant");
+
+	{
+		// LooksMenu::ThrowPick +0x5C on OG and AE: call NiCamera::WindowPointToRay.
+		const auto callSite = REL::ID{ 116364, 2223353 }.address() + 0x5C;
+		const auto* instruction = reinterpret_cast<const std::uint8_t*>(callSite);
+		std::int32_t displacement = 0;
+		std::memcpy(&displacement, instruction + 1, sizeof(displacement));
+		const auto target = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(callSite + 5) + displacement);
+		if (instruction[0] == 0xE8 && (!isOG || target == REL::ID{ 1351962 }.address())) {
+			stl::write_thunk_call<LooksMenu_ThrowPick_WindowPointToRay>(callSite);
+			logger::info("[LooksMenu] Installed face pick cursor clamp");
+		} else {
+			logger::error("[LooksMenu] ThrowPick WindowPointToRay call did not match; face pick clamp NOT installed");
+		}
+	}
 
 	// Fix dynamic resolution for HBAO
 	stl::write_thunk_call<DrawWorld_Render_PreUI_NVHBAO>(
@@ -2137,7 +2248,8 @@ void Upscaling::LoadSettings(SettingsLoad a_mode)
 	settings.dlssgGeneratedFrames = static_cast<uint>(ini.GetLongValue("Settings", "iDLSSGGeneratedFrames", 0));
 	settings.dynamicMFGEnabled = static_cast<uint>(ini.GetLongValue("Settings", "bDynamicMFGEnabled", 0));
 	settings.dynamicMFGTargetFPS = static_cast<uint>(ini.GetLongValue("Settings", "iDynamicMFGTargetFPS", 300));
-	settings.reflexMode = static_cast<uint>(ini.GetLongValue("Settings", "iReflexMode", 1));
+	const auto reflex = ini.GetLongValue("Settings", "iReflexMode", 1);
+	settings.reflexMode = reflex >= 0 && reflex <= 4 ? static_cast<uint>(reflex) : 1u;
 	settings.dlssModelPreset = static_cast<uint>(std::clamp<long>(ini.GetLongValue("Settings", "iDLSSModelPreset", 0), 0, 4));
 	settings.dlssNREnabled = static_cast<uint>(ini.GetLongValue("DLSSNR", "bEnabled", 0) == 1);
 	settings.dlssNRDisableInMenus = ini.GetBoolValue("DLSSNR", "bDisableInMenus", false) ? 1u : 0u;
@@ -2338,6 +2450,7 @@ void Upscaling::OnDataLoaded()
 {
 	RE::UI::GetSingleton()->RegisterSink<RE::MenuOpenCloseEvent>(this);
 	LoadSettings();
+	if (Streamline::GetSingleton()->frameWarpRuntime) FrameWarp::RegisterInput();
 	ApplyTextureMemoryUpgradeReserve(true);
 	UpdateGameSettings();
 }
@@ -3073,10 +3186,20 @@ bool Upscaling::EnsureFrameGenerationPatchResources(float2 a_renderSize, DXGI_FO
 		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		srvDesc.Texture2D.MipLevels = 1;
 
-		frameGenerationPreAlphaTexture = std::make_unique<Texture2D>(desc);
-		frameGenerationPreAlphaTexture->CreateSRV(srvDesc);
+		try {
+			auto snapshot = std::make_unique<Texture2D>(desc);
+			snapshot->CreateSRV(srvDesc);
+			frameGenerationPreAlphaTexture = std::move(snapshot);
+		} catch (const std::exception& e) {
+			if (!frameWarpAlphaUnavailable) logger::warn("[Upscaling] First-person snapshot unavailable: {}", e.what());
+			frameWarpAlphaUnavailable = true;
+			return false;
+		}
 		logger::debug("[FG] Pre-alpha snapshot allocated {}x{}", width, height);
 	}
+
+	// Frame Warp needs the color difference even when interpolation is off.
+	if (!WantsFrameGenerationInputs()) return frameGenerationPreAlphaTexture->srv != nullptr;
 
 	if (!matches(frameGenerationMotionVectorTexture, a_motionVectorFormat)) {
 		RetireD3D11Texture(frameGenerationMotionVectorTexture);
@@ -3140,14 +3263,137 @@ bool Upscaling::EnsureFrameGenerationPatchResources(float2 a_renderSize, DXGI_FO
 		frameGenerationDepthTexture->uav;
 }
 
+void Upscaling::CaptureDLSSAlpha(bool before)
+try
+{
+	auto& s = dlssAlpha;
+	const auto stamp = static_cast<uint64_t>(Util::State_GetSingleton()->frameCount) + 1;
+	if (before) {
+		s.preStamp = s.readyStamp = 0;
+		if (!d3d12DLSSActive || s.unavailable) return;
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* camera = RE::PlayerCamera::GetSingleton();
+		if (!player || (player->gunState != RE::GUN_STATE::kSighted && player->gunState != RE::GUN_STATE::kFireSighted) ||
+			!camera || !camera->currentState ||
+			(camera->currentState != camera->cameraStates[RE::CameraStates::kFirstPerson] &&
+				camera->currentState != camera->cameraStates[RE::CameraStates::kIronSights])) return;
+	} else if (s.preStamp != stamp) {
+		return;
+	}
+
+	auto* renderer = RE::BSGraphics::GetRendererData();
+	auto& color = renderer->renderTargets[Util::ResolveRenderTarget(Util::RenderTarget::kMainTemp)];
+	if (!color.texture || !color.srView) return;
+	auto* source = reinterpret_cast<ID3D11Texture2D*>(color.texture);
+	D3D11_TEXTURE2D_DESC target{};
+	source->GetDesc(&target);
+	if (target.SampleDesc.Count != 1 || target.ArraySize != 1) return;
+	const auto size = GetFrameGenerationPatchSize(target, target);
+	const auto w = static_cast<UINT>(size.x);
+	const auto h = static_cast<UINT>(size.y);
+	// Keep both snapshots local to the central first-person overlay.
+	const UINT side = std::min(w, h) / 8 * 2;
+	if (!side) return;
+	D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+	reinterpret_cast<ID3D11ShaderResourceView*>(color.srView)->GetDesc(&view);
+	D3D11_TEXTURE2D_DESC tile{};
+	tile.Width = tile.Height = side;
+	tile.MipLevels = tile.ArraySize = tile.SampleDesc.Count = 1;
+	tile.Format = view.Format;
+	tile.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	if (s.width != w || s.height != h || !SharedTextureMatches(s.before, tile)) {
+		s.historyStamp = 0;
+		if (!before) return;
+		s.width = w;
+		s.height = h;
+		EnsureTexture2D(tile, s.before, true, false);
+		EnsureTexture2D(tile, s.after, true, false);
+	}
+	const UINT x = (w - side) / 2, y = (h - side) / 2;
+	const D3D11_BOX region{ x, y, 0, x + side, y + side, 1 };
+	auto* context = reinterpret_cast<ID3D11DeviceContext*>(renderer->context);
+	context->CopySubresourceRegion((before ? s.before : s.after)->resource.get(), 0, 0, 0, 0, source, 0, &region);
+	(before ? s.preStamp : s.readyStamp) = stamp;
+}
+catch (const std::exception& e) {
+	dlssAlpha.unavailable = true;
+	logger::warn("[DLSS] First-person snapshot unavailable: {}", e.what());
+}
+
+void Upscaling::PatchDLSSAlphaMotion(uint32_t slot)
+try
+{
+	auto& s = dlssAlpha;
+	const auto stamp = static_cast<uint64_t>(Util::State_GetSingleton()->frameCount) + 1;
+	if (s.readyStamp != stamp || s.unavailable) return;
+	s.readyStamp = 0;
+	auto& mv = *dlssMotionVectorSharedTextures[slot];
+	auto& depth = *dlssDepthSharedTextures[slot];
+	if (mv.desc.Width != s.width || mv.desc.Height != s.height || mv.desc.Format != DXGI_FORMAT_R16G16_FLOAT) return;
+	FrameTiming::Gpu11Scope gpu("Upscaling.DLSSAlphaMotion");
+	if (!s.shader) {
+		s.shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(
+			L"Data/F4SE/Plugins/FrameGeneration/GenerateSharedBuffersCS.hlsl", {}, "cs_5_0", "DLSSMotion")));
+		if (!s.shader) {
+			logger::warn("[DLSS] First-person motion shader unavailable, keeping engine motion");
+			s.unavailable = true;
+			return;
+		}
+		s.constants = std::make_unique<ConstantBuffer>(ConstantBufferDesc<float4>(true));
+	}
+	auto tile = s.before->desc;
+	tile.Format = DXGI_FORMAT_R8_UNORM;
+	tile.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	EnsureTexture2D(tile, s.current, true, true);
+	tile.Format = mv.desc.Format;
+	tile.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+	EnsureTexture2D(tile, s.motion, false, true);
+	EnsureTextureSRV(mv);
+	EnsureTextureSRV(depth);
+	auto* context = reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::GetRendererData()->context);
+	const bool consecutive = s.historyStamp && s.historyStamp + 1 == stamp;
+	// DLSS's raster sample offset is -jitter. Map this sample to the previous grid.
+	s.constants->Update(float4{ jitter.x - s.previousJitter.x, jitter.y - s.previousJitter.y, consecutive ? 1.0f : 0.0f, 0.0f });
+	ID3D11Buffer* cb = s.constants->CB();
+	ID3D11ShaderResourceView* views[]{ s.before->srv.get(), s.after->srv.get(), mv.srv.get(), depth.srv.get(),
+		consecutive ? s.previous->srv.get() : nullptr };
+	ID3D11UnorderedAccessView* outputs[]{ s.motion->uav.get(), nullptr, s.current->uav.get() };
+	context->CSSetConstantBuffers(0, 1, &cb);
+	context->CSSetShaderResources(0, ARRAYSIZE(views), views);
+	context->CSSetUnorderedAccessViews(0, ARRAYSIZE(outputs), outputs, nullptr);
+	context->CSSetShader(s.shader.get(), nullptr, 0);
+	context->Dispatch((tile.Width + 7) / 8, (tile.Height + 7) / 8, 1);
+	std::fill_n(views, ARRAYSIZE(views), nullptr);
+	std::fill_n(outputs, ARRAYSIZE(outputs), nullptr);
+	context->CSSetShaderResources(0, ARRAYSIZE(views), views);
+	context->CSSetUnorderedAccessViews(0, ARRAYSIZE(outputs), outputs, nullptr);
+	cb = nullptr;
+	context->CSSetConstantBuffers(0, 1, &cb);
+	context->CSSetShader(nullptr, nullptr, 0);
+	if (consecutive) {
+		context->CopySubresourceRegion(mv.resource.get(), 0, (s.width - tile.Width) / 2, (s.height - tile.Height) / 2, 0,
+			s.motion->resource.get(), 0, nullptr);
+	}
+	std::swap(s.previous, s.current);
+	s.previousJitter = jitter;
+	s.historyStamp = stamp;
+}
+catch (const std::exception& e) {
+	dlssAlpha.unavailable = true;
+	logger::warn("[DLSS] Keeping original first-person motion: {}", e.what());
+}
+
 void Upscaling::PreFrameGenerationAlpha()
 {
+	CaptureDLSSAlpha(true);
 	static auto gameViewport = Util::State_GetSingleton();
 	frameGenerationBuffersReady = false;
 	frameGenerationPreAlphaReady = false;
-	if (!WantsFrameGenerationInputs()) {
-		return;
-	}
+	auto* swap = DX12SwapChain::GetSingleton();
+	preAlphaWarpSlot = !frameWarpAlphaUnavailable && swap->FrameWarpActive() ? swap->GetFrameIndex() : kDX12FrameCount;
+	const bool guides = WantsFrameGenerationInputs();
+	if (preAlphaWarpSlot < frameWarpAlpha.size()) frameWarpAlpha[preAlphaWarpSlot].stamp = 0;
+	else if (!guides) return;
 	FrameTiming::CpuScope cpu("FG.PreAlphaSnapshot");
 	FrameTiming::Gpu11Scope gpu("FG.PreAlphaSnapshot");
 
@@ -3155,7 +3401,7 @@ void Upscaling::PreFrameGenerationAlpha()
 	auto context = reinterpret_cast<ID3D11DeviceContext*>(rendererData->context);
 	auto& colorPostAlpha = rendererData->renderTargets[Util::ResolveRenderTarget(Util::RenderTarget::kMainTemp)];
 	auto& motionVector = rendererData->renderTargets[Util::ResolveRenderTarget(Util::RenderTarget::kMotionVectors)];
-	if (!colorPostAlpha.texture || !colorPostAlpha.srView || !motionVector.texture) {
+	if (!colorPostAlpha.texture || !colorPostAlpha.srView || (guides && !motionVector.texture)) {
 		return;
 	}
 
@@ -3163,14 +3409,21 @@ void Upscaling::PreFrameGenerationAlpha()
 	reinterpret_cast<ID3D11Texture2D*>(colorPostAlpha.texture)->GetDesc(&colorDesc);
 	D3D11_SHADER_RESOURCE_VIEW_DESC colorSRVDesc{};
 	reinterpret_cast<ID3D11ShaderResourceView*>(colorPostAlpha.srView)->GetDesc(&colorSRVDesc);
-	D3D11_TEXTURE2D_DESC motionVectorDesc{};
-	reinterpret_cast<ID3D11Texture2D*>(motionVector.texture)->GetDesc(&motionVectorDesc);
+	auto motionVectorDesc = colorDesc;
+	if (guides) reinterpret_cast<ID3D11Texture2D*>(motionVector.texture)->GetDesc(&motionVectorDesc);
 
 	const auto renderSize = GetFrameGenerationPatchSize(colorDesc, motionVectorDesc);
 	if (!EnsureFrameGenerationPatchResources(renderSize, colorDesc.Format, colorSRVDesc.Format, motionVectorDesc.Format)) {
 		return;
 	}
 
+	// The first-person projection uses the backing target. DLSS already compensates
+	// for the render subrect, so its sample offset is in render pixels.
+	if (preAlphaWarpSlot < frameWarpAlpha.size()) {
+		frameWarpAlpha[preAlphaWarpSlot].sampleOffset = upscaleMethod == UpscaleMethod::kDLSS ?
+			float2{ -jitter.x, -jitter.y } :
+			float2{ -jitter.x * colorDesc.Width / renderSize.x, -jitter.y * colorDesc.Height / renderSize.y };
+	}
 	const D3D11_BOX sourceBox{ 0, 0, 0, static_cast<UINT>(renderSize.x), static_cast<UINT>(renderSize.y), 1 };
 	context->CopySubresourceRegion(
 		frameGenerationPreAlphaTexture->resource.get(),
@@ -3185,11 +3438,18 @@ void Upscaling::PreFrameGenerationAlpha()
 	frameGenerationPreAlphaReady = true;
 }
 
+FrameWarp::AlphaMask Upscaling::GetFrameWarpAlpha(uint32_t slot, uint32_t frame) const
+{
+	const auto& alpha = frameWarpAlpha[slot];
+	if (alpha.stamp != static_cast<uint64_t>(frame) + 1) return {};
+	return { alpha.shared.get(), alpha.sampleOffset };
+}
+
 bool Upscaling::PostFrameGenerationAlpha()
 {
+	CaptureDLSSAlpha(false);
 	static auto gameViewport = Util::State_GetSingleton();
-	if (!WantsFrameGenerationInputs() ||
-		!frameGenerationPreAlphaTexture ||
+	if (!frameGenerationPreAlphaTexture ||
 		!frameGenerationPreAlphaReady ||
 		frameGenerationPreAlphaFrame != gameViewport->frameCount) {
 		return false;
@@ -3207,45 +3467,61 @@ bool Upscaling::PostFrameGenerationAlpha()
 		return false;
 	}
 
-	context->OMSetRenderTargets(0, nullptr, nullptr);
-	bool frameGenerationPatched = false;
-
-	if (motionVector.srView && depth.srViewDepth && frameGenerationMotionVectorTexture && frameGenerationDepthTexture) {
-		auto shader = GetGenerateFrameGenerationBuffersCS();
-		if (shader) {
-			ID3D11ShaderResourceView* views[] = {
-				frameGenerationPreAlphaTexture->srv.get(),
-				reinterpret_cast<ID3D11ShaderResourceView*>(colorPostAlpha.srView),
-				reinterpret_cast<ID3D11ShaderResourceView*>(motionVector.srView),
-				reinterpret_cast<ID3D11ShaderResourceView*>(depth.srViewDepth)
-			};
-			context->CSSetShaderResources(0, ARRAYSIZE(views), views);
-
-			ID3D11UnorderedAccessView* uavs[] = {
-				frameGenerationMotionVectorTexture->uav.get(),
-				frameGenerationDepthTexture->uav.get()
-			};
-			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
-			context->CSSetShader(shader, nullptr, 0);
-
-			D3D11_TEXTURE2D_DESC desc{};
-			frameGenerationMotionVectorTexture->resource->GetDesc(&desc);
-			context->Dispatch(static_cast<UINT>(std::ceil(desc.Width / 8.0f)), static_cast<UINT>(std::ceil(desc.Height / 8.0f)), 1);
-
-			ID3D11ShaderResourceView* nullViews[4] = {};
-			context->CSSetShaderResources(0, ARRAYSIZE(nullViews), nullViews);
-			ID3D11UnorderedAccessView* nullUavs[2] = {};
-			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(nullUavs), nullUavs, nullptr);
-			ID3D11ComputeShader* nullShader = nullptr;
-			context->CSSetShader(nullShader, nullptr, 0);
-
-			frameGenerationBuffersFrame = gameViewport->frameCount;
-			frameGenerationBuffersReady = true;
-			frameGenerationPatched = true;
+	const bool guides = WantsFrameGenerationInputs() && motionVector.srView && depth.srViewDepth &&
+		frameGenerationMotionVectorTexture && frameGenerationDepthTexture;
+	const auto& desc = frameGenerationPreAlphaTexture->desc;
+	auto* swap = DX12SwapChain::GetSingleton();
+	const auto slot = swap->GetFrameIndex();
+	auto& alpha = frameWarpAlpha[slot];
+	ID3D11ComputeShader* shader = nullptr;
+	if (preAlphaWarpSlot == slot && swap->WaitForFrameSlot(slot, true)) {
+		// Publish directly into this slot. Its existing input fence covers both
+		// the D3D11 dispatch and the D3D12 read, with no extra copy or flush.
+		try {
+			auto maskDesc = desc;
+			maskDesc.Format = DXGI_FORMAT_R8_UNORM;
+			maskDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+			EnsureSharedD3D12Texture(this, maskDesc, alpha.texture, alpha.shared, true);
+			shader = GetGenerateFrameGenerationBuffersCS(guides, true);
+		} catch (const std::exception& e) {
+			logger::warn("[Reflex 2] First-person alpha mask unavailable: {}", e.what());
 		}
+		frameWarpAlphaUnavailable = !shader;
 	}
+	const bool warp = shader != nullptr;
+	if (!warp && guides) shader = GetGenerateFrameGenerationBuffersCS(true, false);
+	if (!shader) return false;
 
-	return frameGenerationPatched;
+	context->OMSetRenderTargets(0, nullptr, nullptr);
+	ID3D11ShaderResourceView* views[] = {
+		frameGenerationPreAlphaTexture->srv.get(),
+		reinterpret_cast<ID3D11ShaderResourceView*>(colorPostAlpha.srView),
+		reinterpret_cast<ID3D11ShaderResourceView*>(motionVector.srView),
+		reinterpret_cast<ID3D11ShaderResourceView*>(depth.srViewDepth)
+	};
+	ID3D11UnorderedAccessView* uavs[] = {
+		guides ? frameGenerationMotionVectorTexture->uav.get() : nullptr,
+		guides ? frameGenerationDepthTexture->uav.get() : nullptr,
+		warp ? alpha.texture->uav.get() : nullptr
+	};
+	const UINT srvCount = guides ? 4 : 2;
+	const UINT uavCount = warp ? 3 : 2;
+	context->CSSetShaderResources(0, srvCount, views);
+	context->CSSetUnorderedAccessViews(0, uavCount, uavs, nullptr);
+	context->CSSetShader(shader, nullptr, 0);
+	context->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
+
+	ID3D11ShaderResourceView* nullViews[4]{};
+	ID3D11UnorderedAccessView* nullUavs[3]{};
+	context->CSSetShaderResources(0, srvCount, nullViews);
+	context->CSSetUnorderedAccessViews(0, uavCount, nullUavs, nullptr);
+	context->CSSetShader(nullptr, nullptr, 0);
+	if (warp) alpha.stamp = static_cast<uint64_t>(gameViewport->frameCount) + 1;
+	if (guides) {
+		frameGenerationBuffersFrame = gameViewport->frameCount;
+		frameGenerationBuffersReady = true;
+	}
+	return guides;
 }
 
 void Upscaling::CopyFrameGenerationBuffers()
@@ -3702,13 +3978,16 @@ ID3D11ComputeShader* Upscaling::GetCopyDepthToFrameGenerationCS()
 	return copyDepthToFrameGenerationCS.get();
 }
 
-ID3D11ComputeShader* Upscaling::GetGenerateFrameGenerationBuffersCS()
+ID3D11ComputeShader* Upscaling::GetGenerateFrameGenerationBuffersCS(bool guides, bool warp)
 {
-	if (!generateFrameGenerationBuffersCS) {
-		logger::debug("Compiling GenerateSharedBuffersCS.hlsl");
-		generateFrameGenerationBuffersCS.attach((ID3D11ComputeShader*)Util::CompileShader(L"Data/F4SE/Plugins/FrameGeneration/GenerateSharedBuffersCS.hlsl", {}, "cs_5_0"));
+	const auto index = !warp ? 0 : guides ? 1 : 2;
+	constexpr const char* entry[]{ "main", "WithWarp", "WarpOnly" };
+	auto& shader = generateFrameGenerationBuffersCS[index];
+	if (!shader) {
+		logger::debug("Compiling GenerateSharedBuffersCS.hlsl ({})", entry[index]);
+		shader.attach(static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data/F4SE/Plugins/FrameGeneration/GenerateSharedBuffersCS.hlsl", {}, "cs_5_0", entry[index])));
 	}
-	return generateFrameGenerationBuffersCS.get();
+	return shader.get();
 }
 
 ID3D11ComputeShader* Upscaling::GetGenerateDLSSTransparencyMaskCS()
@@ -3901,10 +4180,12 @@ void Upscaling::UpdateUpscaling()
 	upscaleMethod = upscalingBlocked ? UpscaleMethod::kDisabled : upscaleMethodNoMenu;
 	const auto& enbDomain = ENBRenderDomain::Get();
 	const bool virtualENB = enbDomain.Active();
-	const bool nativeFGPath = frameGenerationSettingEnabled && !windowUnavailable && !upscalingBlocked &&
+	const bool nativeScene = !windowUnavailable && !upscalingBlocked &&
 		settings.upscaleMethodPreference == static_cast<uint>(UpscaleMethod::kDisabled) &&
 		(!virtualENB || (enbDomain.Width() == swap->swapChainDesc.Width && enbDomain.Height() == swap->swapChainDesc.Height));
-	if (virtualENB && upscaleMethod == UpscaleMethod::kDisabled && !windowUnavailable && !nativeFGPath) {
+	const bool nativeFGPath = nativeScene && frameGenerationSettingEnabled;
+	const bool nativeWarp = nativeScene && FrameWarp::Selected(settings.reflexMode) && swap->FrameWarpAvailable();
+	if (virtualENB && upscaleMethod == UpscaleMethod::kDisabled && !windowUnavailable && !nativeFGPath && !nativeWarp) {
 		upscaleMethod = UpscaleMethod::kSpatialFallback;
 	}
 
@@ -3956,6 +4237,7 @@ void Upscaling::UpdateUpscaling()
 	const bool dlssgAllowed = generatorPresenterReady && activeFGProvider == FGProvider::DLSSG && frameGenerationSettingEnabled &&
 		!DX12SwapChain::GetSingleton()->IsLoadingRecoveryPending() &&
 		streamline->featureDLSSG &&
+		streamline->slDLSSGSetOptions &&  // DLSS-G Present hooks loaded on this presenter
 		!customRenderingMenu &&
 		!IsFeatureRequestBlocked(FeatureRequest::kDLSSG) &&
 		(!menuBlocksTemporal || dlssgHeldThroughMenu) &&
@@ -3985,8 +4267,7 @@ void Upscaling::UpdateUpscaling()
 		streamline->UsesD3D12() &&
 		upscaleMethod == UpscaleMethod::kDLSS &&
 		streamline->featureDLSS;
-	// SR reads its own unmodified engine guides. Only interpolation needs
-	// the separate first-person alpha snapshots and patched guides.
+	// SR and Frame Warp keep their engine depth. Only interpolation needs full-frame patched guides.
 	frameGenerationInputsWanted = dx12Ready && (frameGenerationActive || externalFrameGenerationActive);
 
 	// SR/NR remain in their render-resolution domain through ordinary pause /
@@ -4044,9 +4325,11 @@ void Upscaling::UpdateUpscaling()
 		auto phaseCount = GetJitterPhaseCount(renderWidth, displayWidth);
 		GetJitterOffset(&jitter.x, &jitter.y, gameViewport->frameCount, phaseCount);
 
-		// Convert to NDC (X negated for DirectX)
-		gameViewport->offsetX = 2.0f * -jitter.x / static_cast<float>(renderWidth);
-		gameViewport->offsetY = 2.0f * jitter.y / static_cast<float>(renderHeight);
+		// FO4 applies the projection offset across the entire backing target.
+		// Dynamic resolution draws into a subrect. The ENB domain resizes the target itself.
+		const bool dlssSubrect = upscaleMethod == UpscaleMethod::kDLSS && !virtualENB;
+		gameViewport->offsetX = 2.0f * -jitter.x / static_cast<float>(dlssSubrect ? displayWidth : renderWidth);
+		gameViewport->offsetY = 2.0f * jitter.y / static_cast<float>(dlssSubrect ? displayHeight : renderHeight);
 		osdRenderSize = { static_cast<float>(renderWidth), static_cast<float>(renderHeight) };
 		osdNativeSize = { static_cast<float>(displayWidth), static_cast<float>(displayHeight) };
 	}
@@ -4458,17 +4741,7 @@ void Upscaling::Upscale(int a_renderTargetIndex)
 			motionVectorTexture = frameGenerationMotionVectorTexture->resource.get();
 		}
 
-		try {
-			CaptureDLSSGInputs(a_renderTargetIndex, motionVectorTexture, renderSize, displaySize);
-		} catch (const std::exception& e) {
-			if (useD3D12DLSS) {
-				ReportFeatureRequestFailure(FeatureRequest::kDLSS, e.what());
-			} else if (frameGenerationActive) {
-				ReportFeatureRequestFailure(FeatureRequest::kDLSSG, e.what());
-			} else if (externalFrameGenerationActive) {
-				ReportFeatureRequestFailure(FeatureRequest::kFSRFrameGeneration, e.what());
-			}
-		}
+		CaptureDLSSGInputs(a_renderTargetIndex, motionVectorTexture, renderSize, displaySize);
 		const bool requestedD3D12FSR = d3d12FSRInputsReady && (externalFrameGenerationActive || captureDLSSGBeforeSharedSR);
 		const bool requestedD3D12DLSS = useD3D12DLSS;
 		const auto frameIndex = dx12SwapChain->GetFrameIndex();
@@ -4896,15 +5169,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 		desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 		if (FAILED(device->CreateBuffer(&desc, nullptr, nrMotionConstants.put()))) { return false; }
 	}
-	// The shared helper creates the resource/UAV, not an SRV. Raw SR guides
-	// previously only needed CopySubresourceRegion and therefore had no SRV.
-	if (!dlssMotionVectorSharedTextures[slot]->srv) {
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-		srvDesc.Format = dlssMotionVectorSharedTextures[slot]->desc.Format;
-		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Texture2D.MipLevels = 1;
-		dlssMotionVectorSharedTextures[slot]->CreateSRV(srvDesc);
-	}
+	EnsureTextureSRV(*dlssMotionVectorSharedTextures[slot]);
 
 	const auto frame = Util::State_GetSingleton()->frameCount;
 	const float2 size(static_cast<float>(width), static_cast<float>(height));
@@ -4987,24 +5252,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 		if (FAILED(device->CreateBuffer(&desc, nullptr, nrAfterMotionConstants.put()))) { return false; }
 	}
 	const float2 outputSize = displaySize;
-	{
-		if (!dlssDepthSharedTextures[slot]->srv) {
-			D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-			view.Format = DXGI_FORMAT_R32_FLOAT;
-			view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-			view.Texture2D.MipLevels = 1;
-			dlssDepthSharedTextures[slot]->CreateSRV(view);
-		}
-	}
-	// The shared helper creates the resource/UAV, not an SRV. Raw SR guides
-	// previously only needed CopySubresourceRegion and therefore had no SRV.
-	if (!dlssMotionVectorSharedTextures[slot]->srv) {
-		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-		srvDesc.Format = dlssMotionVectorSharedTextures[slot]->desc.Format;
-		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-		srvDesc.Texture2D.MipLevels = 1;
-		dlssMotionVectorSharedTextures[slot]->CreateSRV(srvDesc);
-	}
+	EnsureTextureSRV(*dlssDepthSharedTextures[slot]);
+	EnsureTextureSRV(*dlssMotionVectorSharedTextures[slot]);
 
 	const auto frame = Util::State_GetSingleton()->frameCount;
 	const float2 size(static_cast<float>(width), static_cast<float>(height));
@@ -5054,10 +5303,18 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 
 void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_motionVectorTexture, float2 a_renderSize, float2 a_displaySize)
+try
 {
+	// With SR off, the engine owns the scene until it draws its HUD. Sample
+	// before borrowing any render targets and share only frames with motion.
+	auto* dx12SwapChain = DX12SwapChain::GetSingleton();
+	const auto frame = Util::State_GetSingleton()->frameCount;
+	const auto nativeTurn = upscaleMethod == UpscaleMethod::kDisabled && settings.upscaleMethodPreference == 0 ?
+		dx12SwapChain->SampleFrameWarp(frame) : std::nullopt;
+	if (frame != Util::State_GetSingleton()->frameCount) return;
 	// Invalidate this slot before any early return (including a guide mismatch).
 	// A resource remaining alive does not mean it contains this frame's inputs.
-	const auto captureIndex = DX12SwapChain::GetSingleton()->GetFrameIndex();
+	const auto captureIndex = dx12SwapChain->GetFrameIndex();
 	if (captureIndex < dlssD3D12InputsReady.size()) {
 		if (d3d12DLSSActive) {
 			nrCapturedGeneration[captureIndex] = nrSettingsGeneration;
@@ -5074,7 +5331,7 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 	const bool useFrameGeneration = frameGenerationActive;
 	const bool useFSRFrameGeneration = externalFrameGenerationActive;
 	const bool captureFGGuides = useFrameGeneration || useFSRFrameGeneration;
-	if (!captureFGGuides && !useD3D12DLSS) {
+	if (!captureFGGuides && !useD3D12DLSS && !nativeTurn) {
 		return;
 	}
 
@@ -5132,8 +5389,9 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 	}
 	if (ENBRenderDomain::Get().Active()) {
 		const auto& domain = ENBRenderDomain::Get();
-		const bool matchingGuides = motionVectorDesc.Width == domain.Width() &&
-			motionVectorDesc.Height == domain.Height() && depthDesc.Width == domain.Width() && depthDesc.Height == domain.Height();
+		const bool needsMotion = useD3D12DLSS || captureFGGuides;
+		const bool matchingGuides = (!needsMotion || (motionVectorDesc.Width == domain.Width() &&
+			motionVectorDesc.Height == domain.Height())) && depthDesc.Width == domain.Width() && depthDesc.Height == domain.Height();
 		if (!matchingGuides) {
 			static bool loggedGuideMismatch = false;
 			if (!loggedGuideMismatch) {
@@ -5156,9 +5414,8 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 
 	context->OMSetRenderTargets(0, nullptr, nullptr);
 
-	if (DX12SwapChain::GetSingleton()->IsReady()) {
-		auto dx12SwapChain = DX12SwapChain::GetSingleton();
-		if (!motionVectorTexture) {
+	if (dx12SwapChain->IsReady()) {
+		if (!motionVectorTexture && (useD3D12DLSS || captureFGGuides)) {
 			return;
 		}
 
@@ -5285,12 +5542,12 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 		sharedDepthDesc.SampleDesc.Count = 1;
 		sharedDepthDesc.Usage = D3D11_USAGE_DEFAULT;
 		sharedDepthDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-		if (captureFGGuides) {
+		if (captureFGGuides || nativeTurn) {
 			FrameTiming::CpuScope cpu("Upscaling.FGGuideCapture");
 			FrameTiming::Gpu11Scope gpu("Upscaling.FGGuideCapture");
 			if (borrowFGGuides) {
 				borrowFSRResource(dlssgMotionVectorSharedTextures[frameIndex], dlssgMotionVectorD3D12[frameIndex], fsrMotionVectorD3D12[frameIndex].get());
-			} else {
+			} else if (captureFGGuides) {
 				EnsureSharedD3D12Texture(this, sharedMotionVectorDesc, dlssgMotionVectorSharedTextures[frameIndex], dlssgMotionVectorD3D12[frameIndex], false);
 				if (motionVectorDesc.Width == sharedMotionVectorDesc.Width && motionVectorDesc.Height == sharedMotionVectorDesc.Height) {
 					context->CopyResource(dlssgMotionVectorSharedTextures[frameIndex]->resource.get(), motionVectorTexture);
@@ -5358,9 +5615,19 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 			}
 		}
 
+		if (nativeTurn) {
+			if (dlssDepthCaptureFrames[frameIndex] == static_cast<uint64_t>(frame) + 1 &&
+				dx12SwapChain->EvaluateD3D12WorkForCurrentFrame(false, false, false, true, &*nativeTurn).warped) {
+				context->CopyResource(frameBufferResource, dlssgHUDLessSharedTextures[frameIndex]->resource.get());
+			}
+			if (!captureFGGuides) return;
+		}
 		if (useD3D12DLSS) {
 			if (!CaptureRawSRGuides(frameIndex, a_renderSize, a_displaySize)) return;
+			dlssDepthCaptureFrames[frameIndex] = static_cast<uint64_t>(gameViewport->frameCount) + 1;
 			CaptureNRGuides(frameIndex, a_renderSize, a_displaySize);
+			// NR has already consumed engine motion. Only SR uses this correction.
+			PatchDLSSAlphaMotion(frameIndex);
 		}
 
 		bool useDLSSGThisFrame = useFrameGeneration;
@@ -5428,7 +5695,18 @@ void Upscaling::CaptureDLSSGInputs(int a_renderTargetIndex, ID3D11Texture2D* a_m
 		return;
 	}
 	streamline->TagDLSSGResources(dlssgHUDLessTexture->resource.get(), motionVectorTexture, depthTexture, a_renderSize, a_displaySize);
-
+} catch (const std::exception& e) {
+	// Both the SR hook and the native scene hook can allocate shared inputs.
+	if (d3d12DLSSActive) {
+		ReportFeatureRequestFailure(FeatureRequest::kDLSS, e.what());
+	} else if (frameGenerationActive) {
+		ReportFeatureRequestFailure(FeatureRequest::kDLSSG, e.what());
+	} else if (externalFrameGenerationActive) {
+		ReportFeatureRequestFailure(FeatureRequest::kFSRFrameGeneration, e.what());
+	} else {
+		logger::warn("[Reflex 2] Native scene capture failed ({}). Keeping the original scene", e.what());
+		DX12SwapChain::GetSingleton()->DisableFrameWarp();
+	}
 }
 
 bool Upscaling::EvaluateD3D12DLSS(ID3D12GraphicsCommandList* a_commandList, uint32_t a_frameIndex)
@@ -5930,6 +6208,13 @@ void Upscaling::DestroyUpscalingResources(bool a_preserveNativeNR, bool a_intero
 	RetireD3D11Texture(frameGenerationPreAlphaTexture);
 	RetireD3D11Texture(frameGenerationMotionVectorTexture);
 	RetireD3D11Texture(frameGenerationDepthTexture);
+	for (auto& alpha : frameWarpAlpha) {
+		RetireSharedD3D12Texture(alpha.texture, alpha.shared);
+		alpha.stamp = 0;
+	}
+	frameWarpAlphaUnavailable = false;
+	dlssAlpha = {};
+	preAlphaWarpSlot = kDX12FrameCount;
 	frameGenerationPreAlphaReady = false;
 	frameGenerationPreAlphaFrame = 0;
 	frameGenerationBuffersReady = false;

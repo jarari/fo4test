@@ -50,6 +50,7 @@ namespace TextureMemoryReserve
 			// Color, RG16F motion, R32F depth, R8 mask and full-size output slots.
 			e.sr = slots * (input * (color + 4 + 4 + 1) + output * color);
 			if (c.sr == SR::FSR) e.sr += slots * input * color; // opaque-only input
+			if (c.sr == SR::DLSS) e.sr += input * 8; // Two private R32 disocclusion histories.
 			if (c.sharpen || c.nrPasses) e.sr += slots * output * color;
 			e.sr += (c.sr == SR::DLSS ? 64 : 48) * MiB + input * 32 + output * 16;
 		}

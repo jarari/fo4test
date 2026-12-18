@@ -435,14 +435,22 @@ namespace
 			ImGuiMCP::EndDisabled();
 			ImGuiMCP::EndDisabled();
 		}
-		ImGuiMCP::BeginDisabled(selectedProvider == Upscaling::FGProvider::XeSS);
-		static constexpr std::array reflexModes{ "Off", "On", "On + Boost" };
+		static constexpr std::array reflexModes{ "Off", "On", "On + Boost", "Reflex 2 (Frame Warp)", "Reflex 2 (Frame Warp) + Boost" };
 		changed |= ComboSetting(
 			"NVIDIA Reflex",
 			settings.reflexMode,
 			reflexModes,
-			"Controls NVIDIA Reflex low-latency mode. XeSS FG uses XeLL instead.");
-		ImGuiMCP::EndDisabled();
+			"Reflex 2 adds late mouse rotation to the rendered world before HUD composition. Experimental with frame generation.");
+		if (!frameGenerationDisabled && selectedProvider == Upscaling::FGProvider::XeSS)
+			ImGuiMCP::TextDisabled("XeSS FG uses XeLL for latency control. Frame Warp is independent.");
+		if (FrameWarp::Selected(settings.reflexMode)) {
+			if (!streamline->frameWarpRuntime)
+				ImGuiMCP::TextWrapped("Frame Warp needs nvngx_latewarp.dll in Data/F4SE/Plugins/Upscaling/Streamline. Low latency is unchanged.");
+			else if (!DX12SwapChain::GetSingleton()->FrameWarpAvailable())
+				ImGuiMCP::TextWrapped("Frame Warp is unavailable. See Upscaling.log for details.");
+			else
+				ImGuiMCP::TextDisabled("Mouse look only. Move the camera to calibrate after loading.");
+		}
 
 		ImGuiMCP::SeparatorText("FPS Limiter");
 		static constexpr std::array vsyncModes{ "Game setting", "Off", "On" };

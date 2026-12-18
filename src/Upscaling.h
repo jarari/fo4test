@@ -12,6 +12,8 @@
 #include <memory>
 #include <winrt/base.h>
 
+namespace FrameWarp { struct AlphaMask; }
+
 const uint renderTargetsPatch[] = { 0, 20, 57, 24, 25, 23, 58, 59, 28, 3, 9, 60, 61, 4, 29, 1, 2, 36, 37, 22, 10, 11, 7, 8, 64, 14, 16 };
 
 /**
@@ -102,7 +104,7 @@ public:
 		uint dlssgGeneratedFrames = 0;                              ///< MCM index: 0=one generated frame, up to runtime-supported max
 		uint dynamicMFGEnabled = 0;                                 ///< Enable DLSS-G Dynamic Multi Frame Generation when supported
 		uint dynamicMFGTargetFPS = 300;                              ///< Dynamic MFG target FPS; 0 lets Streamline auto-detect display refresh
-		uint reflexMode = 1;                                        ///< Reflex mode: 0=Off, 1=On, 2=On + Boost
+		uint reflexMode = 1;                                        ///< 0=Off, 1=On, 2=On + Boost, 3/4=Frame Warp with On/Boost
 		uint dlssModelPreset = 0;                                   ///< DLSS model preset: 0=Recommended, 1=Default, 2=K, 3=M, 4=L
 		uint dlssNRPosition = 0;                                    ///< 0: Before SR, 1: After SR
 		uint dlssNREnabled = 0;                                     ///< Enable optional NR at the selected SR stage
@@ -338,6 +340,7 @@ public:
 	void CopyDepth();
 	void PreFrameGenerationAlpha();
 	bool PostFrameGenerationAlpha();
+	FrameWarp::AlphaMask GetFrameWarpAlpha(uint32_t slot, uint32_t frame) const;
 	void CopyFrameGenerationBuffers();
 	std::array<uint64_t, kDX12FrameCount> dlssDepthCaptureFrames{};
 	std::array<uint64_t, kDX12FrameCount> fsrDepthCaptureFrames{};
@@ -380,7 +383,7 @@ public:
 	 */
 	ID3D11ComputeShader* GetOverrideDepthCS();
 	ID3D11ComputeShader* GetCopyDepthToFrameGenerationCS();
-	ID3D11ComputeShader* GetGenerateFrameGenerationBuffersCS();
+	ID3D11ComputeShader* GetGenerateFrameGenerationBuffersCS(bool guides, bool warp);
 	ID3D11ComputeShader* GetGenerateDLSSTransparencyMaskCS();
 	void CopyPipboyMaskForSR(uint32_t slot, UINT width, UINT height);
 	std::array<std::unique_ptr<Texture2D>, kDX12FrameCount> pipboyMaskSharedTextures;
@@ -586,7 +589,7 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> overrideLinearDepthCS;       ///< Linear depth upscaling shader
 	winrt::com_ptr<ID3D11ComputeShader> overrideDepthCS;             ///< Depth copy shader
 	winrt::com_ptr<ID3D11ComputeShader> copyDepthToFrameGenerationCS;  ///< Depth copy shader for frame generation inputs
-	winrt::com_ptr<ID3D11ComputeShader> generateFrameGenerationBuffersCS;  ///< First-person alpha motion/depth fix shader for frame generation inputs
+	std::array<winrt::com_ptr<ID3D11ComputeShader>, 3> generateFrameGenerationBuffersCS;  ///< FG, FG with warp, warp only
 	winrt::com_ptr<ID3D11ComputeShader> generateDLSSTransparencyMaskCS;  ///< DLSS transparency/history rejection mask
 	winrt::com_ptr<ID3D11ComputeShader> spatialFallbackUpscaleCS;       ///< Minimal local spatial fallback upscaler
 	winrt::com_ptr<ID3D11PixelShader> BSImagespaceShaderSSLRRaytracing;  ///< Custom SSR shader
@@ -594,6 +597,31 @@ private:
 	std::unique_ptr<Texture2D> frameGenerationPreAlphaTexture;
 	std::unique_ptr<Texture2D> frameGenerationMotionVectorTexture;
 	std::unique_ptr<Texture2D> frameGenerationDepthTexture;
+	struct FirstPersonAlpha
+	{
+		std::unique_ptr<Texture2D> texture;
+		winrt::com_ptr<ID3D12Resource> shared;
+		DirectX::XMFLOAT2 sampleOffset{};
+		uint64_t stamp{};
+	};
+	std::array<FirstPersonAlpha, kDX12FrameCount> frameWarpAlpha;
+	uint32_t preAlphaWarpSlot = kDX12FrameCount;
+	bool frameWarpAlphaUnavailable = false;
+
+	// Private D3D11 tiles. The SR correction does not require FG or Frame Warp.
+	struct DLSSAlphaMotion
+	{
+		std::unique_ptr<Texture2D> before, after, previous, current, motion;
+		std::unique_ptr<ConstantBuffer> constants;
+		winrt::com_ptr<ID3D11ComputeShader> shader;
+		uint32_t width{}, height{};
+		uint64_t preStamp{}, readyStamp{}, historyStamp{};
+		float2 previousJitter{};
+		bool unavailable{};
+	} dlssAlpha;
+	void CaptureDLSSAlpha(bool before);
+	void PatchDLSSAlphaMotion(uint32_t slot);
+
 	bool frameGenerationPreAlphaReady = false;
 	uint32_t frameGenerationPreAlphaFrame = 0;
 	bool frameGenerationBuffersReady = false;

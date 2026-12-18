@@ -331,6 +331,9 @@ void Streamline::LoadInterposer()
 		logger::info("[Streamline] Interposer loaded at address: {0:p}", static_cast<void*>(interposer));
 		logger::info("[Streamline] Runtime path: {}", std::filesystem::path(interposerDirectory).string());
 		directDLSSNR.SetRuntimeDirectory(interposerDirectory);
+		std::error_code ec;
+		frameWarpRuntime = std::filesystem::is_regular_file(L"Data/F4SE/Plugins/Upscaling/Streamline/nvngx_latewarp.dll", ec);
+		logger::info("[Reflex 2] nvngx_latewarp.dll {}", frameWarpRuntime ? "found" : "missing");
 	}
 }
 
@@ -428,6 +431,7 @@ void Streamline::Shutdown()
 	directDLSSNR.Shutdown();
 	// The shared NGX core is owned by Streamline; release our handles first.
 	directDLSSSR.ReleaseAll();
+	disocclusion = {};
 	retainedNativeNRBytes = 0;
 	dlssNRSuspended = false;
 	if (initialized && slShutdown) {
@@ -888,6 +892,9 @@ void Streamline::OnPCLStatsPing()
 
 void Streamline::UpdateReflex(uint a_reflexMode, bool a_forceEnabled)
 {
+	// Frame Warp is a separate NGX pass. Only pass the underlying latency
+	// setting to Reflex, preserving loading, DLSS-G recovery and XeLL policy.
+	if (FrameWarp::Selected(a_reflexMode)) a_reflexMode -= 2;
 	bool retiringDLSSG = reflexRecoveryPresents.load() != 0;
 	if (retiringDLSSG && Upscaling::GetSingleton()->settings.frameGenerationMode != 0) {
 		reflexRecoveryPresents.store(0);
@@ -1918,6 +1925,20 @@ bool Streamline::UpscaleD3D12(ID3D12Resource* a_color, ID3D12Resource* a_outputC
 		return true;
 	};
 
+	// Resolve against the actual SR input, including successful Before-SR NR.
+	// Leave the independent NR/FG guides and the wrist UI's temporal mask alone.
+	const auto resolveSR = [&](ID3D12Resource* input, ID3D12Resource* output) {
+		if (!evaluate(false, input, output, lowResExtent, fullExtent)) return false;
+		if (!a_evaluateSR && !a_animatedTextureMask) {
+			auto* swap = DX12SwapChain::GetSingleton();
+			FrameTiming::Gpu12Scope gpu(a_commandList, "SR.Disocclusion");
+			disocclusion.Apply(swap->GetD3D12Device(), a_commandList, {
+				input, a_motionVectors, a_depth, output, constantsFrameIndex,
+				constantsJitter.x, constantsJitter.y, temporalResetPending || lastTemporalResetFrameIndex == constantsFrameIndex });
+		}
+		return true;
+	};
+
 	const auto& nrExtent = a_nrAfterSR ? fullExtent : lowResExtent;
 	const auto evaluateDLSSNR = [&]() {
 		// Prefer NVIDIA's Streamline plugin when it survived discovery. When
@@ -2013,7 +2034,7 @@ bool Streamline::UpscaleD3D12(ID3D12Resource* a_color, ID3D12Resource* a_outputC
 	if (a_nrAfterSR) {
 		// SR always sees original color in this mode, including NR failure.
 		if (srInputHistoryValid && srInputNRPassCount != 0) { RequestTemporalReset(); }
-		if (!evaluate(false, a_color, a_outputColor, lowResExtent, fullExtent)) {
+		if (!resolveSR(a_color, a_outputColor)) {
 #ifdef UPSCALING_NR_CAPTURE
 			if (capture) { NRDiagnosticCapture::Finish(a_commandList, false, false, 0); }
 #endif
@@ -2093,7 +2114,7 @@ bool Streamline::UpscaleD3D12(ID3D12Resource* a_color, ID3D12Resource* a_outputC
 		// change. Do not blend the original frame with NR's altered appearance.
 		RequestTemporalReset();
 	}
-	if (!evaluate(false, srInput, srOutput, lowResExtent, fullExtent)) {
+	if (!resolveSR(srInput, srOutput)) {
 #ifdef UPSCALING_NR_CAPTURE
 		if (capture) { NRDiagnosticCapture::Finish(a_commandList, neuralRendered, false, evaluatedNRPassCount); }
 #endif
@@ -2324,6 +2345,7 @@ void Streamline::DestroyDLSSResources(bool a_preserveDirectNR)
 	if (!a_preserveDirectNR) { directDLSSNR.ReleaseFeature(); }
 	// Callers drain the D3D12 queue first, so retired handles can go now too.
 	directDLSSSR.ReleaseAll();
+	disocclusion = {};
 
 	if (!initialized || !slFreeResources) {
 		return;

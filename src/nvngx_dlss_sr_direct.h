@@ -10,8 +10,7 @@
 // never creates its own DLSS feature while this path is active, so its
 // per-evaluate VRAM budget bookkeeping and logging are bypassed for SR.
 
-#include <d3d12.h>
-#include <nvsdk_ngx.h>
+#include "nvngx_d3d12.h"
 
 #include <array>
 #include <cstdint>
@@ -46,7 +45,7 @@ namespace nvngx::dlss_sr
 		bool reset = false;
 	};
 
-	class D3D12Backend
+	class D3D12Backend : private D3D12Core
 	{
 	public:
 		D3D12Backend() = default;
@@ -76,12 +75,6 @@ namespace nvngx::dlss_sr
 		NVSDK_NGX_Result GetLastResult() const { return lastResult_; }
 
 	private:
-		using PFun_AllocateParameters = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter**);
-		using PFun_DestroyParameters = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter*);
-		using PFun_CreateFeature = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
-		using PFun_EvaluateFeature = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
-		using PFun_ReleaseFeature = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
-
 		struct Configuration
 		{
 			std::uint32_t createWidth = 0;
@@ -111,11 +104,6 @@ namespace nvngx::dlss_sr
 
 		bool bindAttempted_ = false;
 		bool unavailable_ = false;
-		PFun_AllocateParameters allocateParameters_ = nullptr;
-		PFun_DestroyParameters destroyParameters_ = nullptr;
-		PFun_CreateFeature createFeature_ = nullptr;
-		PFun_EvaluateFeature evaluateFeature_ = nullptr;
-		PFun_ReleaseFeature releaseFeature_ = nullptr;
 
 		NVSDK_NGX_Parameter* parameters_ = nullptr;
 		NVSDK_NGX_Handle* feature_ = nullptr;

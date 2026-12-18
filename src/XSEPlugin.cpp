@@ -124,7 +124,9 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadInterface* a_f
 	ReShadeDepth::Initialize();
 
 	auto& trampoline = REL::GetTrampoline();
-	trampoline.create(1024);
+	// ENB installs the native-UI gateways on top of the common hooks; 1024 bytes
+	// ran out once the Bokeh constant gateways were added.
+	trampoline.create(2048);
 
 	if (ENB_API::RequestENBAPI()) {
 		logger::info("ENB detected");

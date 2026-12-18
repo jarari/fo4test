@@ -104,6 +104,22 @@ The package includes shader files under `Data/F4SE/Plugins/Upscaling/` and `Data
 
 The native settings page is registered under the **Upscaling** section of F4SE Menu Framework. Changes are staged while the menu is open and applied when it closes. Existing installations continue to use `Data/MCM/Settings/Upscaling.ini` as the settings store so user configuration migrates without conversion; the existing Fallout pause-menu close reload path is also retained.
 
+### Reflex 2 (Frame Warp)
+
+Place your own `nvngx_latewarp.dll` in `Data/F4SE/Plugins/Upscaling/Streamline/` before starting the game. The optional NVIDIA runtime is not included. Version 310.7.0 was tested.
+
+In **Upscaling → NVIDIA Reflex**, select **Reflex 2 (Frame Warp)** or **Reflex 2 (Frame Warp) + Boost**. These use `iReflexMode` values 3 and 4. Values 0–2 keep their existing behavior. Missing or failed Latewarp leaves normal latency control in place, including XeLL with XeSS FG.
+
+Move the camera with the mouse to calibrate after loading or changing zoom. The plugin applies up to 1.95° of late rotation to each rendered scene before HUD composition. Frame generation is experimental with this option. Generated frames receive no separate late input sample.
+
+In first person, Frame Warp uses depth and the transparent pass to keep hands, equipment and illuminated markings together. The background can move through tinted glass while both samples stay inside it. Fast turns can temporarily hold the view through a narrow pane. Install the matching `FrameGeneration/GenerateSharedBuffersCS.hlsl` with the plugin, even when frame generation is off.
+
+The [runtime notes](https://github.com/chasmlol/reflex2-warp-lab/blob/main/docs/FINDINGS.md) describe the NGX parameters. To check a local runtime, build with `tests\build_frame_warp_test.cmd` and run `build\tests\frame-warp-gpu.exe "<absolute runtime directory>"`.
+
+### Proton
+
+On Wine, the plugin uses private D3D11 and D3D12 fences to avoid [shared-fence rewinds](https://github.com/LaAutista/Upscaling-Tux-Edition/blob/43ab62e/LINUX.md). A Windows thread-pool callback forwards completed D3D11 work in increasing order. The D3D12 presenter keeps SR output on the same device. No additional INI settings are required.
+
 ## License
 
 This project is licensed under GPL-3.0. See [LICENSE](LICENSE) and [EXCEPTIONS](EXCEPTIONS).

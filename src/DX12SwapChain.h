@@ -1,5 +1,6 @@
 #pragma once
 #include "PresentPacing.h"
+#include "ProtonFence.h"
 
 #include <atomic>
 #include <mutex>
@@ -10,6 +11,7 @@
 
 #include "Buffer.h"
 #include "FrameCount.h"
+#include "FrameWarp.h"
 #include "FrameTiming.h"
 #include "OSD.h"
 
@@ -133,6 +135,9 @@ public:
 	bool IsReady() const { return interopReady.load(std::memory_order_acquire) && !changingPresentation.load(std::memory_order_acquire); }
 	bool UsesNativePresentation() const { return nativePresentation.load(std::memory_order_acquire); }
 	bool CanEvaluateD3D12() const { return IsReady() && !deviceLost; }
+	bool FrameWarpAvailable() const;
+	bool FrameWarpActive() const;
+	void DisableFrameWarp() { frameWarp.Disable(); }
 	bool CanUseD3D12FrameGeneration() const { return CanEvaluateD3D12() && !UsesNativePresentation(); }
 	void PaceFrameStart(uint32_t frame);
 	void NoteSimulationStart(uint32_t frame);
@@ -181,10 +186,13 @@ public:
 		bool dlss = false;
 		bool fsr = false;
 		bool externalFrameGeneration = false;
+		bool warped = false;
 
-		bool Any() const { return dlss || fsr || externalFrameGeneration; }
+		bool Any() const { return dlss || fsr || externalFrameGeneration || warped; }
 	};
-	D3D12EvaluationResult EvaluateD3D12WorkForCurrentFrame(bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration, bool a_waitForD3D11Consumption = true);
+	std::optional<FrameWarp::Turn> SampleFrameWarp(uint32_t frame);
+	D3D12EvaluationResult EvaluateD3D12WorkForCurrentFrame(bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration,
+		bool a_waitForD3D11Consumption = true, const FrameWarp::Turn* nativeTurn = nullptr);
 	bool EvaluateD3D12DLSSForCurrentFrame();
 	bool EvaluateD3D12FSRForCurrentFrame();
 	void SetPresentOverride(ID3D12Resource* a_finalColor, Texture2D* a_sharedColor = nullptr, bool a_evaluated = false);
@@ -209,6 +217,7 @@ private:
 		// Reused only after this context's fence completes, unlike a global
 		// upload buffer which CPU text updates could overwrite while in flight.
 		OSD::Frame12 osd;
+		FrameWarp::Frame warp;
 		winrt::com_ptr<ID3D12Resource> latencyReadback;
 		FrameTiming::Gpu12Slot timing;
 		uint32_t latencyFrame = 0;
@@ -232,8 +241,11 @@ private:
 	void ConsumeLatencyTimestamp(CommandContext& a_context);
 	void ResetLatencyTelemetry();
 	bool FenceFrameSlotAfterPresent(UINT a_frameIndex, CommandContext* a_context = nullptr);
-	D3D12EvaluationResult EvaluateD3D12WorkOnCommandList(ID3D12GraphicsCommandList* a_commandList, UINT a_frameIndex, bool a_evaluateDLSS, bool a_evaluateFSR, bool a_evaluateFSRFrameGeneration);
+	FrameWarp::Backend frameWarp;
+	UINT64 frameWarpFence = 0;
 	bool WaitForCommandFence(UINT64 a_value, bool a_publishD3D11 = true);
+	HRESULT SignalD3D11(UINT64 value);
+	HRESULT WaitOnD3D11(UINT64 value);
 	bool QueueD3D11ReuseWait(UINT64 a_value, const char* gpuMarker);
 	void RefreshBackBuffers();
 	void RecreateInteropTextures();
@@ -246,6 +258,7 @@ private:
 	HRESULT PresentNative(UINT a_syncInterval, UINT a_flags);
 	HRESULT CreateNativeSwapChain(IDXGIFactory2* a_factory, const DXGI_SWAP_CHAIN_DESC1& a_desc);
 	bool ReleasePresentationBackend();
+	bool AreDLSSGPresentationHooksLoaded() const;
 	bool SetDLSSGPresentationHooks(bool a_enabled);
 
 	winrt::com_ptr<ID3D12Device> proxyD3D12Device;
@@ -255,6 +268,7 @@ private:
 	winrt::com_ptr<ID3D12Fence> d3d12Fence;
 	winrt::com_ptr<ID3D12Fence> commandFence;
 	winrt::com_ptr<ID3D11Fence> d3d11CommandFence;
+	std::unique_ptr<ProtonFence> protonFence;
 	winrt::com_ptr<ID3D12Resource> swapChainBuffers[kDX12FrameCount];
 	std::unique_ptr<Texture2D> swapChainBufferProxy;
 	std::unique_ptr<D3D11D3D12SharedTexture> swapChainBufferProxyENB;

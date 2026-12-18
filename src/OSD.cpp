@@ -620,6 +620,8 @@ std::string OSD::BuildDetailedText() const
 	}
 	text += line;
 
+	if (FrameWarp::Selected(upscaling->settings.reflexMode))
+		text += DX12SwapChain::GetSingleton()->FrameWarpAvailable() ? "Frame Warp: Enabled\n" : "Frame Warp: Unavailable\n";
 	if (activeMethod == Upscaling::UpscaleMethod::kDLSS) {
 		std::snprintf(line, sizeof(line), "Res: %.0fx%.0f -> %.0fx%.0f\n", upscaling->osdRenderSize.x, upscaling->osdRenderSize.y, upscaling->osdNativeSize.x, upscaling->osdNativeSize.y);
 		text += line;

@@ -20,6 +20,7 @@
 #include "sl_dlss_nr.h"
 #include "nvngx_dlss_nr_private.h"
 #include "nvngx_dlss_sr_direct.h"
+#include "DLSSDisocclusion.h"
 #include "Buffer.h"
 
 #include <limits>
@@ -255,6 +256,7 @@ public:
 	bool dlssgBlockedByFP16Output = false; ///< Output-format fallback; does not disable DLSS SR or Reflex.
 	bool featureNIS = false; ///< True if NVIDIA Image Scaling is available
 	bool featureReflex = false; ///< True if NVIDIA Reflex is available
+	bool frameWarpRuntime = false; ///< Optional Latewarp snippet alongside sl.interposer.dll
 	bool featurePCL = false; ///< True if PCL markers are available
 	bool featureImGUI = false; ///< True if Streamline ImGui debug UI is available
 	bool dlssgActive = false; ///< True if DLSS-G options are currently enabled
@@ -402,4 +404,5 @@ private:
 	int lastDLSSSRPathDirect = -1;
 	nvngx::dlss_nr::D3D12Backend directDLSSNR;
 	nvngx::dlss_sr::D3D12Backend directDLSSSR;
+	DLSSDisocclusion disocclusion;
 };
