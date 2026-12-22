@@ -26,6 +26,7 @@
 #include "Screenshot.h"
 #include "ReShadeDepth.h"
 #include "PipboyTemporalMask.h"
+#include <Scaleform/G/GFx_Viewport.h>
 #include "TextureMemoryReserve.h"
 #include "FeatureRetryPolicy.h"
 #include "UpscalingMenu.h"
@@ -347,6 +348,42 @@ struct Interface3D_Renderer_Create
 			}
 		}
 		return renderer;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+/** @brief Size custom-rendered menu movies (Pip-Boy, terminals) from unscaled render targets */
+struct Interface3D_Renderer_SetViewport
+{
+	static void thunk(RE::Interface3D::Renderer* a_renderer, Scaleform::GFx::Movie* a_movie, const float* a_rect)
+	{
+		func(a_renderer, a_movie, a_rect);
+
+		// The engine sizes the movie once, when the menu opens, from the render target
+		// table. Menus open on another thread, so this can run while OverrideRenderTargets
+		// has the table scaled and leave the screen shrunk until the menu is closed.
+		using InitialTarget = uint32_t (*)(RE::Interface3D::Renderer*);
+		static REL::Relocation<InitialTarget> initialTarget{ REL::ID{ 1111397, 2222575 } };
+		const auto [width, height] = Upscaling::GetSingleton()->GetUnscaledRenderTargetSize(initialTarget(a_renderer));
+		if (!width || !height) {
+			return;
+		}
+
+		Scaleform::GFx::Viewport viewport{};
+		a_movie->GetViewport(&viewport);
+		if (viewport.bufferWidth == static_cast<int32_t>(width) && viewport.bufferHeight == static_cast<int32_t>(height)) {
+			return;
+		}
+
+		// Same arithmetic as the engine; a_rect is { left, right, top, bottom }.
+		viewport.bufferWidth = static_cast<int32_t>(width);
+		viewport.bufferHeight = static_cast<int32_t>(height);
+		viewport.left = static_cast<int32_t>(a_rect[0] * width);
+		viewport.top = static_cast<int32_t>(a_rect[2] * height);
+		viewport.width = static_cast<int32_t>((a_rect[1] - a_rect[0]) * width);
+		viewport.height = static_cast<int32_t>((a_rect[3] - a_rect[2]) * height);
+		a_movie->SetViewport(viewport);
+		logger::info("[Interface3D] Corrected a menu viewport sized while render targets were scaled ({}x{})", width, height);
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -1270,6 +1307,8 @@ namespace
 	{
 		float widthScale{ 1.0f };   // proxy width / State backBufferWidth
 		float heightScale{ 1.0f };  // proxy height / State backBufferHeight
+		float fullWidth{ 0.0f };
+		float fullHeight{ 0.0f };
 	};
 	thread_local ProxyImageSpaceDimensions g_proxyImageSpaceDimensions;
 
@@ -1305,6 +1344,8 @@ public:
 		g_proxyImageSpaceDimensions.heightScale =
 			static_cast<float>(ScaleDimension(a_state->backBufferHeight, a_heightRatio)) /
 			static_cast<float>(a_state->backBufferHeight);
+		g_proxyImageSpaceDimensions.fullWidth = static_cast<float>(a_state->backBufferWidth);
+		g_proxyImageSpaceDimensions.fullHeight = static_cast<float>(a_state->backBufferHeight);
 		++g_proxyImageSpaceDimensionsDepth;
 		active_ = true;
 	}
@@ -1336,9 +1377,11 @@ private:
 
 /**
  * @brief Bokeh DOF derives pixel constant row 1 (2/w, 1.147/w, 1.638/h) and
- * vertex constant row 0 (w, h, w/2, h/2) from State.backBufferWidth/Height.
- * Rescale only those constants, and only for calls made by Bokeh::Render while
- * the proxy range is active, instead of mutating the shared State.
+ * vertex constant row 0 from the frame size. OG reads State.backBufferWidth/Height,
+ * which stays display-sized. AE reads RenderTargetManager.renderTargetData[1], which
+ * OverrideRenderTargets has already shrunk, so rescaling it again would zoom the scene.
+ * Rescale only constants that still hold the full size, and only for calls made by
+ * Bokeh::Render while the proxy range is active, instead of mutating the shared State.
  */
 struct ImageSpaceShaderParam_SetPixelConstant_BokehProxy
 {
@@ -1346,9 +1389,11 @@ struct ImageSpaceShaderParam_SetPixelConstant_BokehProxy
 	{
 		if (a_row == 1 && g_bokehProxyScopeDepth != 0 && IsBokehRenderCaller(_ReturnAddress())) {
 			const auto& dims = g_proxyImageSpaceDimensions;
-			a_x /= dims.widthScale;
-			a_y /= dims.widthScale;
-			a_z /= dims.heightScale;
+			if (a_x * dims.fullWidth < 2.001f) {
+				a_x /= dims.widthScale;
+				a_y /= dims.widthScale;
+				a_z /= dims.heightScale;
+			}
 		}
 		func(This, a_row, a_x, a_y, a_z, a_w);
 	}
@@ -1361,10 +1406,12 @@ struct ImageSpaceShaderParam_SetVertexConstant_BokehProxy
 	{
 		if (a_row == 0 && g_bokehProxyScopeDepth != 0 && IsBokehRenderCaller(_ReturnAddress())) {
 			const auto& dims = g_proxyImageSpaceDimensions;
-			a_x *= dims.widthScale;
-			a_y *= dims.heightScale;
-			a_z *= dims.widthScale;
-			a_w *= dims.heightScale;
+			if (a_x == dims.fullWidth && a_y == dims.fullHeight) {
+				a_x *= dims.widthScale;
+				a_y *= dims.heightScale;
+				a_z *= dims.widthScale;
+				a_w *= dims.heightScale;
+			}
 		}
 		func(This, a_row, a_x, a_y, a_z, a_w);
 	}
@@ -1467,7 +1514,9 @@ struct DrawWorld_Imagespace_RenderEffectRange
 			func(This, 0, 3, 1, 1);
 
 			upscaling->OverrideRenderTargets({ 1, 4, 29, 16 });
-			upscaling->OverrideDepth(true);
+			// The wrist Pip-Boy arm is drawn after HBAO made this frame's copy. Without a
+			// fresh one, depth of field sees the background there and blurs the arm.
+			upscaling->OverrideDepth(true, true);
 			SetDynamicResolutionRatio(renderTargetManager, 1.0f, 1.0f);
 
 			{
@@ -1946,6 +1995,12 @@ void Upscaling::InstallHooks()
 	stl::write_vfunc<0x1, ImageSpaceEffectTemporalAA_Render>(RE::VTABLE::ImageSpaceEffectTemporalAA[0]);
 	// Fixed Fallout 4 entry points use explicit gateway prologues. These lengths
 	// are instruction-boundary sizes verified in both OG 1.10.163 and AE 1.11.221.
+	if (!REX::FModule::IsRuntimeNG()) {
+		stl::detour_thunk_gateway<Interface3D_Renderer_SetViewport>(
+			REL::ID{ 825410, 2222552 },
+			5,
+			"Interface3D::Renderer::SetViewport");
+	}
 	stl::detour_thunk_gateway<Interface3D_Renderer_Create>(
 		REL::ID{ 88488, 2222519 },
 		5,
@@ -2740,6 +2795,23 @@ void Upscaling::UpdateRenderTargets(float a_currentWidthRatio, float a_currentHe
 	EnsureTexture2D(texDesc, depthOverrideTexture, true, true);
 }
 
+std::pair<uint32_t, uint32_t> Upscaling::GetUnscaledRenderTargetSize(uint32_t a_index) const
+{
+	if (a_index >= 100) {
+		return {};
+	}
+	const auto* renderTargetManager = Util::RenderTargetManager_GetSingleton();
+	for (;;) {
+		const auto generation = renderTargetDataGeneration.load();
+		const auto& properties = (generation & 1) ? originalRenderTargetData[a_index] : renderTargetManager->renderTargetData[a_index];
+		const std::pair<uint32_t, uint32_t> size{ properties.width, properties.height };
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (renderTargetDataGeneration.load() == generation) {
+			return size;
+		}
+	}
+}
+
 void Upscaling::OverrideRenderTargets(std::initializer_list<int> a_indicesToCopy)
 {
 	// Replace all patched render targets with their scaled proxy versions
@@ -2754,6 +2826,9 @@ void Upscaling::OverrideRenderTargets(std::initializer_list<int> a_indicesToCopy
 
 	for (int i = 0; i < 100; i++) {
 		originalRenderTargetData[i] = renderTargetManager->renderTargetData[i];
+	}
+	++renderTargetDataGeneration;  // odd: the table is scaled
+	for (int i = 0; i < 100; i++) {
 		renderTargetManager->renderTargetData[i].width = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].width) * ratios.width);
 		renderTargetManager->renderTargetData[i].height = static_cast<uint>(static_cast<float>(renderTargetManager->renderTargetData[i].height) * ratios.height);
 	}
@@ -2811,6 +2886,7 @@ void Upscaling::ResetRenderTargets(std::initializer_list<int> a_indicesToCopy)
 	for (int i = 0; i < 100; i++) {
 		renderTargetManager->renderTargetData[i] = originalRenderTargetData[i];
 	}
+	++renderTargetDataGeneration;  // even: the table is restored
 
 	// Check and restore pixel shader SRVs that reference proxy render targets
 	static auto rendererData = RE::BSGraphics::GetRendererData();
@@ -2884,7 +2960,7 @@ void Upscaling::ResetRenderTargets(std::initializer_list<int> a_indicesToCopy)
 	DrawWorld_Imagespace_SetUseDynamicResolutionViewportAsDefaultViewport::func(renderTargetManager, true);
 }
 
-void Upscaling::OverrideDepth(bool a_doCopy)
+void Upscaling::OverrideDepth(bool a_doCopy, bool a_refresh)
 {
 	static auto rendererData = RE::BSGraphics::GetRendererData();
 
@@ -2896,9 +2972,9 @@ void Upscaling::OverrideDepth(bool a_doCopy)
 	if (a_doCopy) {
 		static auto gameViewport = Util::State_GetSingleton();
 
-		// Only copy depth once per frame
+		// Copy depth once per frame, unless the caller needs geometry drawn since
 		static auto previousFrame = gameViewport->frameCount;
-		if (previousFrame != gameViewport->frameCount)
+		if (a_refresh || previousFrame != gameViewport->frameCount)
 			CopyDepth();
 		previousFrame = gameViewport->frameCount;
 	}

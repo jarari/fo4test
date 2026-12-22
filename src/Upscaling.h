@@ -287,6 +287,12 @@ public:
 	RE::BSGraphics::RenderTarget originalRenderTargets[101];      ///< Original full-resolution render targets
 	RE::BSGraphics::RenderTarget proxyRenderTargets[101];         ///< Scaled proxy render targets
 	RE::BSGraphics::RenderTargetProperties originalRenderTargetData[100];  ///< Original RT properties
+	std::atomic<uint32_t> renderTargetDataGeneration{ 0 };  ///< Odd while the engine's RT property table is scaled
+
+	/**
+	 * @brief Full size of a render target, valid on any thread while the table is being overridden
+	 */
+	std::pair<uint32_t, uint32_t> GetUnscaledRenderTargetSize(uint32_t a_index) const;
 
 	// ========================================
 	// Sampler State Management
@@ -327,7 +333,7 @@ public:
 	 * Replaces depth buffer SRV with full-resolution depth for correct
 	 * depth testing in post-processing effects
 	 */
-	void OverrideDepth(bool a_doCopy = true);
+	void OverrideDepth(bool a_doCopy = true, bool a_refresh = false);
 
 	/**
 	 * @brief Restore original depth buffer

@@ -80,6 +80,45 @@ namespace
 		return true;
 	}
 
+	/**
+	 * @brief Keep every fence that sl.common makes a queue wait on alive.
+	 *
+	 * sl.common remembers those fences per queue as raw pointers. DLSS-G leaves one
+	 * behind each time it is unloaded, and the first GPU stall over 500 ms makes
+	 * sl.common walk the list and call the freed fence. Every later Present then
+	 * fails the same way. One small fence per DLSS-G activation is never released.
+	 */
+	struct ID3D12CommandQueue_Wait_KeepStreamlineFences
+	{
+		static HRESULT STDMETHODCALLTYPE thunk(ID3D12CommandQueue* This, ID3D12Fence* a_fence, UINT64 a_value)
+		{
+			const auto caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+			if (a_fence && caller - image.base < image.size) {
+				const std::scoped_lock lock(mutex);
+				if (std::ranges::find(fences, a_fence) == fences.end()) {
+					a_fence->AddRef();
+					fences.push_back(a_fence);
+				}
+			}
+			return func(This, a_fence, a_value);
+		}
+
+		static void Install(ID3D12CommandQueue* a_queue)
+		{
+			if (image.base || !GetLoadedImage(GetModuleHandleW(L"sl.common.dll"), image)) {
+				return;
+			}
+			// Another thread may call Wait between the vtable write and the assignment of func.
+			*(std::uintptr_t*)&func = (*reinterpret_cast<std::uintptr_t**>(a_queue))[15];
+			stl::detour_vfunc<15, ID3D12CommandQueue_Wait_KeepStreamlineFences>(a_queue);
+		}
+
+		static inline REL::Relocation<decltype(thunk)> func;
+		static inline LoadedImage image;
+		static inline std::mutex mutex;
+		static inline std::vector<ID3D12Fence*> fences;
+	};
+
 	template <std::size_t N, std::size_t M>
 	std::uintptr_t FindUniqueExecutablePattern(
 		const LoadedImage& a_image,
@@ -763,6 +802,7 @@ void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter, Streamline* a_str
 	LogStreamlineProxy(a_streamline, "d3d12Device", d3d12Device.get());
 	LogStreamlineProxy(a_streamline, "deviceForQueue", proxyD3D12Device.get());
 	LogStreamlineProxy(a_streamline, "commandQueue", commandQueue.get());
+	ID3D12CommandQueue_Wait_KeepStreamlineFences::Install(commandQueue.get());
 
 	for (auto& context : commandContexts) {
 		DX::ThrowIfFailed(d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(context.allocator.put())));

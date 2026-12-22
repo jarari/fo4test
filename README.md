@@ -106,7 +106,7 @@ The native settings page is registered under the **Upscaling** section of F4SE M
 
 ### Reflex 2 (Frame Warp)
 
-Place your own `nvngx_latewarp.dll` in `Data/F4SE/Plugins/Upscaling/Streamline/` before starting the game. The optional NVIDIA runtime is not included. Version 310.7.0 was tested.
+The release includes NVIDIA's `nvngx_latewarp.dll` 310.7.0 in `Data/F4SE/Plugins/Upscaling/Streamline/`. Frame Warp is unavailable when that file is missing.
 
 In **Upscaling → NVIDIA Reflex**, select **Reflex 2 (Frame Warp)** or **Reflex 2 (Frame Warp) + Boost**. These use `iReflexMode` values 3 and 4. Values 0–2 keep their existing behavior. Missing or failed Latewarp leaves normal latency control in place, including XeLL with XeSS FG.
 
