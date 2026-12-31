@@ -4410,8 +4410,20 @@ void Upscaling::UpdateUpscaling()
 		osdNativeSize = { static_cast<float>(displayWidth), static_cast<float>(displayHeight) };
 	}
 
-	originalDynamicHeightRatio = virtualENB ? 1.0f : resolutionScale;
-	originalDynamicWidthRatio = virtualENB ? 1.0f : resolutionScale;
+	// Hand the engine ratios that make a WHOLE number of pixels (the render size this plugin already uses, floored). A fractional width (3440 x 0.6667 =
+	// 2293.33) is kept by one of the engine's viewport setters and cut to 2293 by another, so the effect-shader overlays (F4EE body overlays, tattoos) drawn
+	// after the water pass sit a third of a pixel off the body they copy and lose the depth test on every triangle sloping one way.
+	auto wholeRatio = [](uint a_display, float a_scale) {
+		const float display = static_cast<float>(a_display);
+		const float whole = std::floor(display * a_scale);
+		float ratio = whole / display;
+		while (display * ratio < whole) {
+			ratio = std::nextafter(ratio, 2.0f);
+		}
+		return ratio;
+	};
+	originalDynamicHeightRatio = virtualENB ? 1.0f : wholeRatio(displayHeight, resolutionScale);
+	originalDynamicWidthRatio = virtualENB ? 1.0f : wholeRatio(displayWidth, resolutionScale);
 
 	SetDynamicResolutionRatio(renderTargetManager, originalDynamicWidthRatio, originalDynamicHeightRatio);
 
